@@ -1,0 +1,294 @@
+{
+  "annotations": {
+    "list": []
+  },
+  "editable": true,
+  "fiscalYearStartMonth": 0,
+  "graphTooltip": 1,
+  "id": null,
+  "links": [],
+  "panels": [
+    {
+      "datasource": { "type": "prometheus", "uid": "llmscope-prometheus" },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "reqps",
+          "color": { "mode": "palette-classic" }
+        },
+        "overrides": []
+      },
+      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 0 },
+      "id": 1,
+      "title": "LLM Request Rate by Provider & Status",
+      "type": "timeseries",
+      "targets": [
+        {
+          "expr": "sum by (provider, status) (rate(llm_requests_total[5m]))",
+          "legendFormat": "{{provider}} ({{status}})",
+          "refId": "A"
+        }
+      ]
+    },
+    {
+      "datasource": { "type": "prometheus", "uid": "llmscope-prometheus" },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "percentunit",
+          "color": { "mode": "thresholds" },
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              { "color": "green", "value": null },
+              { "color": "yellow", "value": 0.02 },
+              { "color": "red", "value": 0.05 }
+            ]
+          }
+        },
+        "overrides": []
+      },
+      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 0 },
+      "id": 2,
+      "title": "LLM API Error Rate",
+      "type": "timeseries",
+      "targets": [
+        {
+          "expr": "sum(rate(llm_request_errors_total[5m])) / clamp_min(sum(rate(llm_requests_total[5m])), 0.001)",
+          "legendFormat": "Error Ratio",
+          "refId": "A"
+        }
+      ]
+    },
+    {
+      "datasource": { "type": "prometheus", "uid": "llmscope-prometheus" },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "s",
+          "color": { "mode": "palette-classic" }
+        },
+        "overrides": []
+      },
+      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 8 },
+      "id": 3,
+      "title": "Inference Latency Percentiles (Avg / p95 / p99)",
+      "type": "timeseries",
+      "targets": [
+        {
+          "expr": "sum(rate(llm_request_duration_seconds_sum[5m])) / clamp_min(sum(rate(llm_request_duration_seconds_count[5m])), 0.001)",
+          "legendFormat": "Avg Latency",
+          "refId": "A"
+        },
+        {
+          "expr": "histogram_quantile(0.95, sum by (le) (rate(llm_request_duration_seconds_bucket[5m])))",
+          "legendFormat": "p95 Latency",
+          "refId": "B"
+        },
+        {
+          "expr": "histogram_quantile(0.99, sum by (le) (rate(llm_request_duration_seconds_bucket[5m])))",
+          "legendFormat": "p99 Latency",
+          "refId": "C"
+        }
+      ]
+    },
+    {
+      "datasource": { "type": "prometheus", "uid": "llmscope-prometheus" },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "color": { "mode": "palette-classic" }
+        },
+        "overrides": []
+      },
+      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 8 },
+      "id": 4,
+      "title": "Token Consumption (Input vs Output)",
+      "type": "timeseries",
+      "targets": [
+        {
+          "expr": "sum by (model) (increase(llm_input_tokens_total[15m]))",
+          "legendFormat": "Input · {{model}}",
+          "refId": "A"
+        },
+        {
+          "expr": "sum by (model) (increase(llm_output_tokens_total[15m]))",
+          "legendFormat": "Output · {{model}}",
+          "refId": "B"
+        }
+      ]
+    },
+    {
+      "datasource": { "type": "prometheus", "uid": "llmscope-prometheus" },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "currencyINR",
+          "color": { "mode": "palette-classic" }
+        },
+        "overrides": []
+      },
+      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 16 },
+      "id": 5,
+      "title": "Estimated AI Cost by Provider & Model (INR)",
+      "type": "barchart",
+      "targets": [
+        {
+          "expr": "sum by (provider, model) (llm_estimated_cost_total{currency=\"INR\"})",
+          "legendFormat": "{{provider}} / {{model}}",
+          "refId": "A"
+        }
+      ]
+    },
+    {
+      "datasource": { "type": "prometheus", "uid": "llmscope-prometheus" },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "s",
+          "color": { "mode": "palette-classic" }
+        },
+        "overrides": []
+      },
+      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 16 },
+      "id": 6,
+      "title": "Provider Latency Comparison (p95)",
+      "type": "bargauge",
+      "targets": [
+        {
+          "expr": "histogram_quantile(0.95, sum by (le, provider) (rate(llm_request_duration_seconds_bucket[15m])))",
+          "legendFormat": "{{provider}}",
+          "refId": "A"
+        }
+      ]
+    },
+    {
+      "datasource": { "type": "loki", "uid": "llmscope-loki" },
+      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 24 },
+      "id": 7,
+      "title": "Redacted Application Logs (Loki)",
+      "type": "logs",
+      "targets": [
+        {
+          "expr": "{service=~\"llmscope.*\"}",
+          "refId": "A"
+        }
+      ]
+    },
+    {
+      "datasource": { "type": "tempo", "uid": "llmscope-tempo" },
+      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 24 },
+      "id": 8,
+      "title": "Recent LLM Request Traces (Tempo)",
+      "type": "table",
+      "targets": [
+        {
+          "queryType": "traceqlSearch",
+          "filters": [
+            {
+              "id": "service-name",
+              "operator": "=",
+              "scope": "resource",
+              "tag": "service.name",
+              "value": ["llmscope-backend"],
+              "valueType": "string"
+            }
+          ],
+          "limit": 20,
+          "refId": "A"
+        }
+      ]
+    },
+    {
+      "datasource": { "type": "prometheus", "uid": "llmscope-prometheus" },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "s",
+          "color": { "mode": "palette-classic" }
+        },
+        "overrides": []
+      },
+      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 32 },
+      "id": 9,
+      "title": "Time to First Token (TTFT p95) by Model",
+      "type": "timeseries",
+      "targets": [
+        {
+          "expr": "histogram_quantile(0.95, sum by (le, model) (rate(llm_time_to_first_token_seconds_bucket[5m])))",
+          "legendFormat": "TTFT p95 · {{model}}",
+          "refId": "A"
+        }
+      ]
+    },
+    {
+      "datasource": { "type": "prometheus", "uid": "llmscope-prometheus" },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "color": { "mode": "palette-classic" }
+        },
+        "overrides": []
+      },
+      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 32 },
+      "id": 10,
+      "title": "Generation Throughput (Output Tokens/sec p50)",
+      "type": "timeseries",
+      "targets": [
+        {
+          "expr": "histogram_quantile(0.50, sum by (le, model) (rate(llm_output_tokens_per_second_bucket[5m])))",
+          "legendFormat": "{{model}} tok/s",
+          "refId": "A"
+        }
+      ]
+    },
+    {
+      "datasource": { "type": "prometheus", "uid": "llmscope-prometheus" },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "color": { "mode": "palette-classic" }
+        },
+        "overrides": []
+      },
+      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 40 },
+      "id": 11,
+      "title": "Guardrail Evaluations & Flags",
+      "type": "barchart",
+      "targets": [
+        {
+          "expr": "sum by (check_type, outcome) (llm_guardrail_triggers_total)",
+          "legendFormat": "{{outcome}} · {{check_type}}",
+          "refId": "A"
+        }
+      ]
+    },
+    {
+      "datasource": { "type": "prometheus", "uid": "llmscope-prometheus" },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "color": { "mode": "palette-classic" }
+        },
+        "overrides": []
+      },
+      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 40 },
+      "id": 12,
+      "title": "Circuit Breaker Failover Reroutes & Wasted Tokens",
+      "type": "timeseries",
+      "targets": [
+        {
+          "expr": "sum by (from_provider, to_model) (llm_failover_events_total)",
+          "legendFormat": "Failover {{from_provider}} -> {{to_model}}",
+          "refId": "A"
+        },
+        {
+          "expr": "sum by (provider) (llm_wasted_tokens_total)",
+          "legendFormat": "Wasted Tokens · {{provider}}",
+          "refId": "B"
+        }
+      ]
+    }
+  ],
+  "refresh": "15s",
+  "schemaVersion": 39,
+  "tags": ["llmscope", "ai-observability", "opentelemetry", "prometheus", "loki", "tempo"],
+  "templating": { "list": [] },
+  "time": { "from": "now-1h", "to": "now" },
+  "title": "LLMScope — Multi-Model AI Observability",
+  "uid": "llmscope-overview"
+}

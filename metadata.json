@@ -1,0 +1,6 @@
+{
+  "name": "LLMScope",
+  "description": "Multi-Model AI Observability Platform — Monitor. Compare. Diagnose. Track LLM latency, tokens, estimated costs, metrics, logs, and distributed traces with OpenTelemetry and Grafana.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

@@ -1,0 +1,94 @@
+groups:
+  - name: llmscope_ai_observability_alerts
+    interval: 15s
+    rules:
+      - alert: LLMHighP95Latency
+        expr: histogram_quantile(0.95, sum by (le, provider, model) (rate(llm_request_duration_seconds_bucket[5m]))) > 3
+        for: 1m
+        labels:
+          severity: critical
+          domain: ai-observability
+        annotations:
+          summary: "High p95 inference latency on {{ $labels.provider }}/{{ $labels.model }}"
+          description: "p95 latency exceeded 3 seconds (current value: {{ $value | printf \"%.2f\" }}s)."
+
+      - alert: LLMHighTTFT
+        expr: histogram_quantile(0.95, sum by (le, provider, model) (rate(llm_time_to_first_token_seconds_bucket[5m]))) > 1.2
+        for: 1m
+        labels:
+          severity: warning
+          domain: ai-observability
+        annotations:
+          summary: "Elevated Time-to-First-Token (TTFT) on {{ $labels.model }}"
+          description: "Streaming TTFT p95 exceeded 1.2s, degrading interactive UX."
+
+      - alert: LLMHighErrorRate
+        expr: (sum by (provider) (rate(llm_request_errors_total[5m])) / clamp_min(sum by (provider) (rate(llm_requests_total[5m])), 0.001)) > 0.05
+        for: 1m
+        labels:
+          severity: critical
+          domain: ai-observability
+        annotations:
+          summary: "LLM API error rate > 5% on {{ $labels.provider }}"
+          description: "Error ratio reached {{ $value | humanizePercentage }} over the last 5 minutes."
+
+      - alert: LLMGuardrailViolationSpike
+        expr: sum by (provider, model, check_type) (increase(llm_guardrail_triggers_total{outcome="flagged"}[15m])) > 5
+        for: 1m
+        labels:
+          severity: warning
+          domain: ai-safety
+        annotations:
+          summary: "Guardrail flags spiking ({{ $labels.check_type }}) on {{ $labels.model }}"
+          description: "More than 5 guardrail violations detected in 15 minutes."
+
+      - alert: LLMProviderCircuitBreakerOpen
+        expr: sum by (from_provider, to_provider, to_model) (increase(llm_failover_events_total[5m])) > 0
+        for: 0m
+        labels:
+          severity: info
+          domain: resilience
+        annotations:
+          summary: "Auto-Failover active: {{ $labels.from_provider }} -> {{ $labels.to_provider }}/{{ $labels.to_model }}"
+          description: "Circuit breaker rerouted {{ $value }} requests away from degraded provider."
+
+      - alert: LLMWastedTokensBudgetAlert
+        expr: sum by (provider) (increase(llm_wasted_tokens_total[1h])) > 25000
+        for: 2m
+        labels:
+          severity: warning
+          domain: finops
+        annotations:
+          summary: "High token waste on failed calls for {{ $labels.provider }}"
+          description: "Over 25,000 input tokens were billed on failed/timed-out requests in the last hour."
+
+      - alert: LLMSilentSchemaDrift
+        expr: llm_prompt_schema_validity_ratio < 0.90
+        for: 1m
+        labels:
+          severity: critical
+          domain: ai-quality
+        annotations:
+          summary: "Silent HTTP-200 JSON schema drift on {{ $labels.prompt_version }}"
+          description: "JSON schema validity dropped to {{ $value | humanizePercentage }} even while HTTP 200 OK remained healthy."
+
+      - alert: LLMCostPerValidResponseSpike
+        expr: llm_cost_per_valid_response_inr > 0.08
+        for: 1m
+        labels:
+          severity: warning
+          domain: finops
+        annotations:
+          summary: "Cost per Valid Response spiked on {{ $labels.prompt_version }}"
+          description: "Effective cost per schema-valid completion reached ₹{{ $value | printf \"%.3f\" }} due to verbosity bloat or invalid retries."
+
+      - alert: LLMFinOpsBudgetBreach
+        expr: llm_finops_hourly_burn_inr > llm_finops_budget_cap_inr
+        for: 0m
+        labels:
+          severity: critical
+          domain: finops
+        annotations:
+          summary: "Hourly AI spend burn exceeded configured FinOps budget cap"
+          description: "Current hourly burn ₹{{ $value | printf \"%.2f\" }}/hr breached cap — engage Tier-2 Local Llama 3.1 (₹0) kill-switch."
+
