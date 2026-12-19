@@ -9,13 +9,16 @@ import {
   Download,
   Terminal,
   ArrowUpRight,
-  AlertTriangle,
   CheckCircle2,
   RotateCcw,
   ShieldCheck,
   Zap,
   GitBranch,
   Flame,
+  KeyRound,
+  Play,
+  Pause,
+  Radio,
 } from 'lucide-react';
 import {
   ResponsiveContainer,
@@ -34,30 +37,38 @@ import {
   Tooltip,
   Legend,
 } from 'recharts';
-import { motion } from 'motion/react';
+import { AnimatePresence, motion } from 'motion/react';
 import { useTelemetry, type NavSection } from '../context/TelemetryContext';
 import { LivePipelineConsole } from '../components/LivePipelineConsole';
-import type { ProviderId, TimeRange } from '../types/telemetry';
+import {
+  Button,
+  Panel,
+  PanelHeader,
+  NoticeBanner,
+  Select,
+  SegmentedControl,
+  Skeleton,
+  StaggerGroup,
+  StaggerItem,
+  FAST_TRANSITION,
+  CHART_TOOLTIP_STYLE,
+  CHART_GRID_STROKE,
+  CHART_AXIS_STROKE,
+} from '../components/ui';
+import type { Environment, ProviderId, TimeRange } from '../types/telemetry';
 import {
   downloadCsv,
   formatCompactNumber,
   formatCurrency,
+  formatLatencyMs,
   formatNumber,
   providerDisplayName,
 } from '../utils/format';
 
-const TOOLTIP_STYLE = {
-  backgroundColor: '#111827',
-  borderColor: '#263247',
-  borderRadius: '6px',
-  fontSize: '12px',
-  color: '#E2E8F0',
-};
-
 function MiniSparkline({ data, color }: { data: number[]; color: string }) {
   const chartData = data.map((v, i) => ({ i, v }));
   return (
-    <div className="h-9 w-20 shrink-0">
+    <div className="h-8 w-16 sm:w-[72px] shrink-0">
       <ResponsiveContainer width="100%" height="100%">
         <AreaChart data={chartData} margin={{ top: 2, right: 0, bottom: 0, left: 0 }}>
           <Area
@@ -78,23 +89,28 @@ function MiniSparkline({ data, color }: { data: number[]; color: string }) {
 export function OverviewPage() {
   const {
     loading,
-    error,
     overview,
     settings,
     providers,
+    requests,
+    alertEvents,
     timeRange,
     setTimeRange,
+    envFilter,
+    setEnvFilter,
     providerFilter,
     setProviderFilter,
     modelFilter,
     setModelFilter,
+    liveStreamEnabled,
+    setLiveStreamEnabled,
     setCurrency,
+    updateSettings,
     simulateIncident,
-    activateAutoFailover,
-    resolveIncident,
-    resetDemoData,
+    activateFailover,
+    resetIncident,
     runLiveProbe,
-    generateRcaReport,
+    generateAutomatedRca,
     navigateToTrace,
     setActiveSection,
     setMetricsModalOpen,
@@ -113,39 +129,123 @@ export function OverviewPage() {
 
   if (loading && !overview) {
     return (
-      <div className="space-y-6">
-        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-6 gap-4">
-          {Array.from({ length: 6 }).map((_, idx) => (
-            <div
-              key={idx}
-              className="h-28 bg-[#151C2C] border border-[#263247] rounded-lg animate-pulse"
-            />
-          ))}
-        </div>
+      <div className="space-y-5">
+        <Skeleton className="h-12 w-full" />
+        <Skeleton className="h-28 w-full" />
+        <Skeleton className="h-20 w-full" />
         <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
-          {Array.from({ length: 4 }).map((_, idx) => (
-            <div
-              key={idx}
-              className="h-72 bg-[#151C2C] border border-[#263247] rounded-lg animate-pulse"
-            />
-          ))}
+          <Skeleton className="h-72 w-full" />
+          <Skeleton className="h-72 w-full" />
         </div>
       </div>
     );
   }
 
-  if (error || !overview) {
+  if (!overview) {
     return (
-      <div className="bg-[#151C2C] border border-[#263247] rounded-lg p-8 text-center space-y-3">
+      <Panel padded className="max-w-xl mx-auto text-center space-y-3 py-10">
         <p className="text-sm text-[#EF4444] font-medium">
-          {error || 'Failed to load observability data.'}
+          Failed to connect to the LLMScope telemetry backend.
         </p>
-        <button
-          onClick={refreshAll}
-          className="px-4 py-2 text-xs font-medium bg-[#8B5CF6] text-white rounded-md hover:bg-[#7C3AED]"
-        >
-          Retry Connection
-        </button>
+        <p className="text-xs text-[#9BA3B5]">
+          Ensure the backend server is reachable on port 3000 and retry.
+        </p>
+        <div className="pt-1">
+          <Button variant="primary" size="md" onClick={refreshAll}>
+            Retry Connection
+          </Button>
+        </div>
+      </Panel>
+    );
+  }
+
+  // Honest UNCONFIGURED state: Zero fabricated numbers when LIVE mode has no configured providers
+  if (overview.dataState === 'unconfigured') {
+    return (
+      <div className="py-4">
+        <Panel padded className="max-w-3xl mx-auto space-y-5 p-6 sm:p-8">
+          <div className="flex items-start gap-3.5">
+            <div className="w-9 h-9 rounded-[9px] bg-[#19150C] border border-[#F59E0B]/25 flex items-center justify-center shrink-0">
+              <KeyRound className="w-4 h-4 text-[#F59E0B]" />
+            </div>
+            <div className="space-y-1">
+              <h2 className="text-base font-semibold tracking-[-0.015em] text-[#F3F4F8]">
+                No Live LLM Providers Configured
+              </h2>
+              <p className="text-xs text-[#9BA3B5] leading-relaxed">
+                LLMScope is running in <strong className="text-[#F3F4F8]">LIVE MODE</strong> with
+                zero provider credentials detected on the server. To prevent misleading dashboards,
+                no fabricated metrics or synthetic charts are displayed.
+              </p>
+            </div>
+          </div>
+
+          <div className="bg-[#090A0F] border border-white/[0.08] rounded-[8px] p-4 font-mono text-xs text-[#C8CFDE] space-y-1.5">
+            <div className="text-[#687185]">
+              # Configure at least one server-side provider key in .env:
+            </div>
+            <div>OPENAI_API_KEY=&quot;sk-...&quot;</div>
+            <div>GROQ_API_KEY=&quot;gsk_...&quot;</div>
+            <div>OPENROUTER_API_KEY=&quot;sk-or-v1-...&quot;</div>
+            <div>OLLAMA_BASE_URL=&quot;http://localhost:11434&quot;</div>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2.5 pt-1">
+            <Button
+              variant="warning"
+              size="md"
+              onClick={() => updateSettings({ demoMode: true })}
+            >
+              <Play className="w-3.5 h-3.5" />
+              Switch to Demo Mode (Simulated Dataset)
+            </Button>
+            <Button variant="secondary" size="md" onClick={() => setActiveSection('models')}>
+              Inspect Provider Status
+            </Button>
+            <Button variant="ghost" size="md" onClick={() => setActiveSection('playground')}>
+              Open Playground
+            </Button>
+          </div>
+        </Panel>
+      </div>
+    );
+  }
+
+  // Honest LIVE Empty State: Live providers configured, awaiting first real inference request
+  if (overview.dataState === 'live' && overview.kpis.totalRequests === 0) {
+    return (
+      <div className="py-4">
+        <Panel padded className="max-w-3xl mx-auto space-y-5 p-6 sm:p-8">
+          <div className="flex items-start gap-3.5">
+            <div className="w-9 h-9 rounded-[9px] bg-[#0C1914] border border-[#22C55E]/25 flex items-center justify-center shrink-0">
+              <CheckCircle2 className="w-4 h-4 text-[#22C55E]" />
+            </div>
+            <div className="space-y-1">
+              <h2 className="text-base font-semibold tracking-[-0.015em] text-[#F3F4F8]">
+                Live Mode Active — Awaiting First Inference Request
+              </h2>
+              <p className="text-xs text-[#9BA3B5] leading-relaxed">
+                Configured server providers:{' '}
+                <span className="font-mono text-[#22C55E]">
+                  {overview.configuredLiveProviders.map(providerDisplayName).join(', ')}
+                </span>
+                . Send a real prompt via the Playground or{' '}
+                <code className="font-mono text-[#F3F4F8]">POST /api/inference</code> to populate
+                live latency, token usage, cost, traces, and structured logs.
+              </p>
+            </div>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2.5">
+            <Button variant="primary" size="md" onClick={() => setActiveSection('playground')}>
+              <Terminal className="w-3.5 h-3.5" />
+              Open Inference Playground
+            </Button>
+            <Button variant="secondary" size="md" onClick={() => setActiveSection('models')}>
+              Test Provider Connections
+            </Button>
+          </div>
+        </Panel>
       </div>
     );
   }
@@ -160,18 +260,18 @@ export function OverviewPage() {
       settings.currency === 'INR'
         ? Math.round(pt.openaiCostUsd * usdRate * 100) / 100
         : pt.openaiCostUsd,
-    Anthropic:
+    Groq:
       settings.currency === 'INR'
-        ? Math.round(pt.anthropicCostUsd * usdRate * 100) / 100
-        : pt.anthropicCostUsd,
+        ? Math.round(pt.groqCostUsd * usdRate * 100) / 100
+        : pt.groqCostUsd,
+    OpenRouter:
+      settings.currency === 'INR'
+        ? Math.round(pt.openrouterCostUsd * usdRate * 100) / 100
+        : pt.openrouterCostUsd,
     Ollama:
       settings.currency === 'INR'
         ? Math.round(pt.ollamaCostUsd * usdRate * 100) / 100
         : pt.ollamaCostUsd,
-    Total:
-      settings.currency === 'INR'
-        ? Math.round(pt.totalCostUsd * usdRate * 100) / 100
-        : pt.totalCostUsd,
   }));
 
   const costByModelChart = modelComparison.map((m) => ({
@@ -184,6 +284,9 @@ export function OverviewPage() {
     { name: 'Success', value: successVsFailure.successCount, color: '#22C55E' },
     { name: 'Failed', value: successVsFailure.failureCount, color: '#EF4444' },
   ];
+
+  const recentFailures = requests.filter((r) => r.status === 'error').slice(0, 4);
+  const firingAlerts = alertEvents.filter((e) => e.status === 'firing').slice(0, 4);
 
   const handleExportOverviewCsv = () => {
     downloadCsv(
@@ -215,12 +318,9 @@ export function OverviewPage() {
     );
   };
 
-  const kpiCards: Array<{
+  const kpiCells: Array<{
     label: string;
     value: string;
-    delta: string;
-    deltaPositiveGood: boolean;
-    isPositive: boolean;
     sub: string;
     icon: typeof Activity;
     color: string;
@@ -230,22 +330,16 @@ export function OverviewPage() {
     {
       label: 'Total Requests',
       value: formatNumber(kpis.totalRequests),
-      delta: `${kpis.totalRequestsDeltaPct >= 0 ? '+' : ''}${kpis.totalRequestsDeltaPct}%`,
-      deltaPositiveGood: true,
-      isPositive: kpis.totalRequestsDeltaPct >= 0,
-      sub: `vs prev ${timeRange}`,
+      sub: `${overview.dataState.toUpperCase()} · ${timeRange}`,
       icon: Activity,
-      color: '#8B5CF6',
+      color: '#7C6FF7',
       spark: kpis.sparklines.requests,
       targetSection: 'requests',
     },
     {
       label: 'Average Latency',
       value: `${kpis.avgLatencySec.toFixed(2)}s`,
-      delta: `${kpis.avgLatencyDeltaPct >= 0 ? '+' : ''}${kpis.avgLatencyDeltaPct}%`,
-      deltaPositiveGood: false,
-      isPositive: kpis.avgLatencyDeltaPct <= 0,
-      sub: `vs prev ${timeRange}`,
+      sub: 'end-to-end avg',
       icon: Clock,
       color: incidentActive ? '#EF4444' : '#38BDF8',
       spark: kpis.sparklines.latency,
@@ -253,35 +347,26 @@ export function OverviewPage() {
     },
     {
       label: 'Total Tokens',
-      value: formatNumber(kpis.totalTokens),
-      delta: `${kpis.totalTokensDeltaPct >= 0 ? '+' : ''}${kpis.totalTokensDeltaPct}%`,
-      deltaPositiveGood: true,
-      isPositive: true,
-      sub: `input + output`,
+      value: formatCompactNumber(kpis.totalTokens),
+      sub: 'input + output',
       icon: Layers,
-      color: '#F97316',
+      color: '#F59E0B',
       spark: kpis.sparklines.tokens,
       targetSection: 'analytics',
     },
     {
-      label: 'Estimated AI Cost',
+      label: 'Estimated Cost',
       value: formatCurrency(kpis.estimatedCostUsd, kpis.estimatedCostInr, settings.currency),
-      delta: `${kpis.estimatedCostDeltaPct >= 0 ? '+' : ''}${kpis.estimatedCostDeltaPct}%`,
-      deltaPositiveGood: false,
-      isPositive: kpis.estimatedCostDeltaPct <= 10,
-      sub: `illustrative est.`,
+      sub: 'configurable rates',
       icon: Coins,
-      color: '#FACC15',
+      color: '#EAB308',
       spark: kpis.sparklines.cost,
       targetSection: 'analytics',
     },
     {
       label: 'Error Rate',
-      value: `${kpis.errorRatePct.toFixed(2)}%`,
-      delta: `${kpis.errorRateDeltaPct >= 0 ? '+' : ''}${kpis.errorRateDeltaPct}%`,
-      deltaPositiveGood: false,
-      isPositive: kpis.errorRatePct < 2.0,
-      sub: incidentActive ? 'above 5% SLA' : 'within SLA',
+      value: `${kpis.errorRatePct.toFixed(1)}%`,
+      sub: kpis.errorRatePct > 5 ? 'above 5% SLA' : 'within SLA',
       icon: AlertOctagon,
       color: kpis.errorRatePct > 3 ? '#EF4444' : '#22C55E',
       spark: kpis.sparklines.errorRate,
@@ -290,10 +375,7 @@ export function OverviewPage() {
     {
       label: 'Active Models',
       value: String(kpis.activeModels),
-      delta: '3 providers',
-      deltaPositiveGood: true,
-      isPositive: true,
-      sub: 'OpenAI · Claude · Llama',
+      sub: `${overview.providerBreakdown.filter((p) => p.requests > 0).length} active providers`,
       icon: Cpu,
       color: '#22C55E',
       spark: kpis.sparklines.models,
@@ -301,141 +383,202 @@ export function OverviewPage() {
     },
   ];
 
+  const sliCells = [
+    {
+      label: 'Time to First Token (TTFT)',
+      value: `${overview.aiSlis.avgTtftMs}ms`,
+      sub: `p95: ${overview.aiSlis.p95TtftMs}ms`,
+      valueClass: 'text-[#38BDF8]',
+      icon: Zap,
+      iconClass: 'text-[#38BDF8]',
+    },
+    {
+      label: 'Generation Throughput',
+      value: `${overview.aiSlis.avgTokensPerSec} tok/s`,
+      sub: 'llm_tokens_per_second',
+      valueClass: 'text-[#9B90FF]',
+      icon: Activity,
+      iconClass: 'text-[#7C6FF7]',
+    },
+    {
+      label: 'Guardrail Pass Rate',
+      value: `${overview.aiSlis.guardrailPassRatePct.toFixed(1)}%`,
+      sub: `${overview.aiSlis.guardrailFlaggedCount} flagged`,
+      valueClass: 'text-[#22C55E]',
+      icon: ShieldCheck,
+      iconClass: 'text-[#22C55E]',
+    },
+    {
+      label: 'Failed-Call Token Waste',
+      value: `${formatCompactNumber(overview.aiSlis.wastedTokens)} tok`,
+      sub: formatCurrency(
+        overview.aiSlis.wastedCostUsd,
+        overview.aiSlis.wastedCostInr,
+        settings.currency
+      ),
+      valueClass: 'text-[#F59E0B]',
+      icon: Flame,
+      iconClass: 'text-[#F59E0B]',
+    },
+  ];
+
   return (
-    <div className="space-y-6">
-      {/* Active Incident Banner with Closed-Loop Auto-Failover Actions */}
+    <StaggerGroup className="space-y-5">
+      {/* Active Incident Banner */}
+      <AnimatePresence initial={false}>
       {incidentActive && incidentDetails && (
-        <div className="bg-[#1B1218] border border-[#EF4444]/60 rounded-lg p-4 flex flex-col lg:flex-row lg:items-center justify-between gap-4">
-          <div className="space-y-1">
-            <div className="flex items-center gap-2 text-sm font-semibold text-[#EF4444]">
-              <AlertTriangle className="w-4 h-4 shrink-0" />
-              <span>{incidentDetails.title}</span>
-            </div>
-            <p className="text-xs text-slate-300">
-              Affected provider: <span className="font-medium text-white">{providerDisplayName(incidentDetails.affectedProvider)}</span> · Model:{' '}
-              <span className="font-mono text-white">{incidentDetails.affectedModel}</span> · Firing alerts:{' '}
-              <span className="font-mono text-[#EF4444] font-semibold">{overview.activeFiringAlerts}</span>
-            </p>
-          </div>
-          <div className="flex flex-wrap items-center gap-2 shrink-0">
-            <button
-              onClick={() => activateAutoFailover('llama-3.1')}
-              className="px-3 py-1.5 text-xs font-semibold bg-[#38BDF8] hover:bg-[#0EA5E9] text-[#0B0F19] rounded-md inline-flex items-center gap-1.5"
-            >
-              <GitBranch className="w-3.5 h-3.5" />
-              Auto-Failover → Local Llama 3.1 (₹0)
-            </button>
-            <button
-              onClick={() => activateAutoFailover('gpt-4o-mini')}
-              className="px-3 py-1.5 text-xs font-medium bg-[#151C2C] hover:bg-[#1B2435] text-white border border-[#38BDF8]/40 rounded-md inline-flex items-center gap-1.5"
-            >
-              <GitBranch className="w-3.5 h-3.5 text-[#38BDF8]" />
-              Failover → GPT-4o mini
-            </button>
-            <button
-              onClick={() => navigateToTrace(incidentDetails.failedTraceId)}
-              className="px-3 py-1.5 text-xs font-medium bg-[#151C2C] hover:bg-[#1B2435] text-white border border-[#263247] rounded-md inline-flex items-center gap-1.5"
-            >
-              Inspect Failed Trace
-              <ArrowUpRight className="w-3.5 h-3.5" />
-            </button>
-            <button
-              onClick={async () => {
-                await generateRcaReport();
-                setActiveSection('reliability');
-              }}
-              className="px-3 py-1.5 text-xs font-medium bg-[#8B5CF6] hover:bg-[#7C3AED] text-white rounded-md inline-flex items-center gap-1.5"
-            >
-              Generate Auto-RCA
-            </button>
-            <button
-              onClick={resolveIncident}
-              className="px-3 py-1.5 text-xs font-medium bg-[#22C55E] hover:bg-[#16A34A] text-[#0B0F19] rounded-md inline-flex items-center gap-1.5"
-            >
-              <CheckCircle2 className="w-3.5 h-3.5" />
-              Resolve
-            </button>
-          </div>
-        </div>
+        <motion.div
+          key="incident-banner"
+          initial={{ opacity: 0, y: -6 }}
+          animate={{ opacity: 1, y: 0 }}
+          exit={{ opacity: 0, y: -6 }}
+          transition={FAST_TRANSITION}
+        >
+        <NoticeBanner
+          tone="danger"
+          title={incidentDetails.title}
+          actions={
+            <>
+              <Button variant="primary" size="xs" onClick={() => activateFailover('ollama')}>
+                <GitBranch className="w-3.5 h-3.5" />
+                Failover → Ollama (₹0)
+              </Button>
+              <Button variant="secondary" size="xs" onClick={() => activateFailover('groq')}>
+                <GitBranch className="w-3.5 h-3.5 text-[#38BDF8]" />
+                Failover → Groq
+              </Button>
+              <Button
+                variant="secondary"
+                size="xs"
+                onClick={() => navigateToTrace(incidentDetails.failedTraceId)}
+              >
+                Inspect Trace
+                <ArrowUpRight className="w-3.5 h-3.5" />
+              </Button>
+              <Button
+                variant="secondary"
+                size="xs"
+                onClick={async () => {
+                  await generateAutomatedRca();
+                  setActiveSection('reliability');
+                }}
+              >
+                Generate RCA
+              </Button>
+              <Button variant="success" size="xs" onClick={resetIncident}>
+                <CheckCircle2 className="w-3.5 h-3.5" />
+                Resolve
+              </Button>
+            </>
+          }
+        >
+          Affected provider:{' '}
+          <strong className="text-[#F3F4F8]">
+            {providerDisplayName(incidentDetails.affectedProvider)}
+          </strong>{' '}
+          · Model: <span className="font-mono text-[#F3F4F8]">{incidentDetails.affectedModel}</span>{' '}
+          · Firing alerts:{' '}
+          <span className="font-mono text-[#EF4444] font-semibold">
+            {overview.activeFiringAlerts}
+          </span>
+        </NoticeBanner>
+        </motion.div>
       )}
 
       {/* Circuit Breaker Active Failover Banner */}
       {!incidentActive && overview.failoverState?.active && (
-        <div className="bg-[#101D26] border border-[#38BDF8]/50 rounded-lg p-4 flex flex-col lg:flex-row lg:items-center justify-between gap-4">
-          <div className="space-y-1">
-            <div className="flex items-center gap-2 text-sm font-semibold text-[#38BDF8]">
-              <GitBranch className="w-4 h-4 shrink-0" />
-              <span>
-                Circuit Breaker OPEN — Auto-Failover Active ({providerDisplayName(overview.failoverState.fromProvider)} →{' '}
-                {providerDisplayName(overview.failoverState.toProvider)} / {overview.failoverState.toModel})
-              </span>
-            </div>
-            <p className="text-xs text-slate-300">
-              Rerouted <span className="font-mono text-white font-semibold">{formatNumber(overview.failoverState.reroutedRequests)}</span> requests ·
-              Estimated savings:{' '}
-              <span className="font-mono text-[#22C55E] font-semibold">
-                ₹{overview.failoverState.estimatedSavingsInr.toFixed(2)}
-              </span>{' '}
-              · Outage alerts resolved automatically
-            </p>
-          </div>
-          <div className="flex flex-wrap items-center gap-2 shrink-0">
-            {overview.failoverState.latestFailoverTraceId && (
-              <button
-                onClick={() => navigateToTrace(overview.failoverState.latestFailoverTraceId!)}
-                className="px-3 py-1.5 text-xs font-medium bg-[#151C2C] hover:bg-[#1B2435] text-white border border-[#263247] rounded-md inline-flex items-center gap-1.5"
-              >
-                Inspect Failover Trace
-                <ArrowUpRight className="w-3.5 h-3.5" />
-              </button>
-            )}
-            <button
-              onClick={resolveIncident}
-              className="px-3 py-1.5 text-xs font-medium bg-[#1B2435] hover:bg-[#263247] text-slate-200 border border-[#263247] rounded-md"
-            >
-              Close Circuit Breaker
-            </button>
-          </div>
-        </div>
+        <motion.div
+          key="failover-banner"
+          initial={{ opacity: 0, y: -6 }}
+          animate={{ opacity: 1, y: 0 }}
+          exit={{ opacity: 0, y: -6 }}
+          transition={FAST_TRANSITION}
+        >
+        <NoticeBanner
+          tone="info"
+          title={`Circuit Breaker OPEN — Failover Active (${providerDisplayName(
+            overview.failoverState.fromProvider
+          )} → ${providerDisplayName(overview.failoverState.toProvider)} / ${
+            overview.failoverState.toModel
+          })`}
+          actions={
+            <>
+              {overview.failoverState.latestFailoverTraceId && (
+                <Button
+                  variant="secondary"
+                  size="xs"
+                  onClick={() => navigateToTrace(overview.failoverState!.latestFailoverTraceId!)}
+                >
+                  Inspect Failover Trace
+                  <ArrowUpRight className="w-3.5 h-3.5" />
+                </Button>
+              )}
+              <Button variant="secondary" size="xs" onClick={resetIncident}>
+                Close Circuit Breaker
+              </Button>
+            </>
+          }
+        >
+          Rerouted{' '}
+          <span className="font-mono text-[#F3F4F8] font-semibold">
+            {formatNumber(overview.failoverState.reroutedRequests)}
+          </span>{' '}
+          requests · Estimated savings:{' '}
+          <span className="font-mono text-[#22C55E] font-semibold">
+            ₹{overview.failoverState.estimatedSavingsInr.toFixed(2)}
+          </span>
+        </NoticeBanner>
+        </motion.div>
       )}
+      </AnimatePresence>
 
       {/* Workspace Filter & Action Toolbar */}
-      <div className="flex flex-wrap items-center justify-between gap-3 bg-[#151C2C] border border-[#263247] rounded-lg px-4 py-3">
-        <div className="flex flex-wrap items-center gap-2.5">
-          {/* Mobile Time Range selector */}
-          <select
+      <StaggerItem>
+      <div className="flex flex-wrap items-center justify-between gap-3 bg-[#11131B] border border-white/[0.08] rounded-[10px] px-3.5 py-2.5">
+        <div className="flex flex-wrap items-center gap-2">
+          <Select
             aria-label="Time range"
             value={timeRange}
             onChange={(e) => setTimeRange(e.target.value as TimeRange)}
-            className="md:hidden h-8 px-2.5 text-xs bg-[#0B0F19] text-slate-200 border border-[#263247] rounded-md"
+            className="md:hidden"
           >
             <option value="15m">Last 15m</option>
             <option value="1h">Last 1h</option>
             <option value="6h">Last 6h</option>
             <option value="24h">Last 24h</option>
             <option value="7d">Last 7d</option>
-          </select>
+          </Select>
 
-          <select
+          <Select
+            aria-label="Filter by environment"
+            value={envFilter}
+            onChange={(e) => setEnvFilter(e.target.value as Environment | 'all')}
+          >
+            <option value="all">All Environments</option>
+            <option value="production">Production</option>
+            <option value="staging">Staging</option>
+            <option value="development">Development</option>
+          </Select>
+
+          <Select
             aria-label="Filter by provider"
             value={providerFilter}
             onChange={(e) => {
               setProviderFilter(e.target.value as ProviderId | 'all');
               setModelFilter('all');
             }}
-            className="h-8 px-2.5 text-xs bg-[#0B0F19] text-slate-200 border border-[#263247] rounded-md focus:outline-none focus:border-[#8B5CF6]"
           >
             <option value="all">All Providers</option>
             <option value="openai">OpenAI</option>
-            <option value="anthropic">Anthropic</option>
+            <option value="groq">Groq</option>
+            <option value="openrouter">OpenRouter</option>
             <option value="ollama">Ollama (Local)</option>
-          </select>
+          </Select>
 
-          <select
+          <Select
             aria-label="Filter by model"
             value={modelFilter}
             onChange={(e) => setModelFilter(e.target.value)}
-            className="h-8 px-2.5 text-xs bg-[#0B0F19] text-slate-200 border border-[#263247] rounded-md focus:outline-none focus:border-[#8B5CF6]"
           >
             <option value="all">All Models</option>
             {filteredModels.map((m) => (
@@ -443,236 +586,161 @@ export function OverviewPage() {
                 {m.name}
               </option>
             ))}
-          </select>
+          </Select>
 
-          <div className="flex items-center p-0.5 bg-[#0B0F19] border border-[#263247] rounded-md">
-            <button
-              onClick={() => setCurrency('INR')}
-              className={`px-2 py-1 text-xs font-mono rounded ${
-                settings.currency === 'INR'
-                  ? 'bg-[#1B2435] text-white font-medium'
-                  : 'text-slate-400 hover:text-slate-200'
-              }`}
-            >
-              INR ₹
-            </button>
-            <button
-              onClick={() => setCurrency('USD')}
-              className={`px-2 py-1 text-xs font-mono rounded ${
-                settings.currency === 'USD'
-                  ? 'bg-[#1B2435] text-white font-medium'
-                  : 'text-slate-400 hover:text-slate-200'
-              }`}
-            >
-              USD $
-            </button>
-          </div>
+          <SegmentedControl
+            layoutId="overview-currency-switch"
+            size="xs"
+            value={settings.currency}
+            onChange={setCurrency}
+            options={[
+              { value: 'INR', label: <span className="font-mono">INR ₹</span> },
+              { value: 'USD', label: <span className="font-mono">USD $</span> },
+            ]}
+          />
         </div>
 
         <div className="flex flex-wrap items-center gap-2">
-          <button
-            onClick={() => setMetricsModalOpen(true)}
-            className="h-8 px-3 inline-flex items-center gap-1.5 text-xs font-medium text-slate-200 bg-[#0B0F19] hover:bg-[#1B2435] border border-[#263247] rounded-md transition-colors whitespace-nowrap"
-          >
-            <Terminal className="w-3.5 h-3.5 text-[#F97316]" />
-            <span>Prometheus /metrics</span>
-          </button>
-          <button
-            onClick={handleExportOverviewCsv}
-            className="h-8 px-3 inline-flex items-center gap-1.5 text-xs font-medium text-slate-200 bg-[#0B0F19] hover:bg-[#1B2435] border border-[#263247] rounded-md transition-colors whitespace-nowrap"
-          >
+          {settings.demoMode && (
+            <Button
+              variant="secondary"
+              size="sm"
+              onClick={() => setLiveStreamEnabled(!liveStreamEnabled)}
+              className={
+                liveStreamEnabled
+                  ? 'border-[#22C55E]/30 text-[#22C55E] hover:text-[#4ADE80]'
+                  : ''
+              }
+            >
+              {liveStreamEnabled ? (
+                <Pause className="w-3.5 h-3.5" />
+              ) : (
+                <Radio className="w-3.5 h-3.5" />
+              )}
+              <span>{liveStreamEnabled ? 'Pause Stream' : 'Resume Stream'}</span>
+            </Button>
+          )}
+          <Button variant="secondary" size="sm" onClick={() => setMetricsModalOpen(true)}>
+            <Terminal className="w-3.5 h-3.5 text-[#F59E0B]" />
+            <span>/metrics</span>
+          </Button>
+          <Button variant="secondary" size="sm" onClick={handleExportOverviewCsv}>
             <Download className="w-3.5 h-3.5 text-[#38BDF8]" />
             <span>Export CSV</span>
-          </button>
+          </Button>
         </div>
       </div>
+      </StaggerItem>
 
-      {/* Primary Focal Anchor: Live Multi-Model Pipeline & Interactive Probe Console */}
-      <LivePipelineConsole />
-
-      {/* 6 Interactive KPI Cards (Click to drill down) */}
-      <section className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-6 gap-4">
-        {kpiCards.map((card) => {
-          const Icon = card.icon;
+      {/* Unified 6-Cell Hairline Metric Grid */}
+      <StaggerItem>
+      <section
+        aria-label="Key telemetry indicators"
+        className="border border-white/[0.08] rounded-[10px] overflow-hidden bg-white/[0.06] grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-6 gap-px"
+      >
+        {kpiCells.map((cell) => {
+          const Icon = cell.icon;
           return (
             <button
-              key={card.label}
+              key={cell.label}
               type="button"
-              onClick={() => setActiveSection(card.targetSection)}
-              className="text-left bg-[#151C2C] hover:bg-[#1B2435] border border-[#263247] hover:border-[#8B5CF6]/60 rounded-lg p-4 flex flex-col justify-between gap-3 transition-colors group"
+              onClick={() => setActiveSection(cell.targetSection)}
+              className="text-left bg-[#11131B] hover:bg-[#161923] active:bg-[#191D29] p-4 flex flex-col justify-between gap-3 transition-colors duration-150 group"
             >
-              <div className="flex items-center justify-between text-xs text-slate-400">
-                <span className="font-medium truncate group-hover:text-slate-200 transition-colors">
-                  {card.label}
+              <div className="flex items-center justify-between gap-2 text-xs text-[#9BA3B5]">
+                <span className="font-medium truncate group-hover:text-[#F3F4F8] transition-colors">
+                  {cell.label}
                 </span>
-                <Icon className="w-3.5 h-3.5 shrink-0 text-slate-500 group-hover:text-[#8B5CF6] transition-colors" />
+                <Icon className="w-3.5 h-3.5 shrink-0 text-[#687185] group-hover:text-[#9B90FF] transition-colors" />
               </div>
 
               <div className="flex items-end justify-between gap-2">
                 <div className="min-w-0">
-                  <motion.div
-                    key={card.value}
-                    initial={{ opacity: 0.72 }}
-                    animate={{ opacity: 1 }}
-                    transition={{ duration: 0.2 }}
-                    className="text-xl font-bold text-white font-mono tabular-nums tracking-tight truncate"
-                  >
-                    {card.value}
-                  </motion.div>
-                  <div className="flex items-center gap-1.5 mt-1 text-[11px]">
-                    <span
-                      className={`font-mono tabular-nums font-medium ${
-                        card.isPositive ? 'text-[#22C55E]' : 'text-[#EF4444]'
-                      }`}
-                    >
-                      {card.delta}
-                    </span>
-                    <span className="text-slate-500 truncate">{card.sub}</span>
+                  <div className="text-[22px] leading-tight font-semibold text-[#F3F4F8] font-mono tabular-nums tracking-[-0.02em] truncate">
+                    {cell.value}
                   </div>
+                  <div className="text-[11px] text-[#687185] mt-1 truncate">{cell.sub}</div>
                 </div>
-                <MiniSparkline data={card.spark} color={card.color} />
+                <MiniSparkline data={cell.spark} color={cell.color} />
               </div>
             </button>
           );
         })}
       </section>
+      </StaggerItem>
 
-      {/* AI-Specific SLIs & Live OpenTelemetry / Prometheus Pipeline Strip */}
-      {overview.aiSlis && (
-        <section className="space-y-3">
-          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
-            <div className="bg-[#151C2C] border border-[#263247] rounded-lg p-4 flex items-center justify-between gap-3">
-              <div className="space-y-1 min-w-0">
-                <div className="text-xs text-slate-400">Time to First Token (TTFT)</div>
-                <div className="text-lg font-bold font-mono tabular-nums text-[#38BDF8]">
-                  {overview.aiSlis.avgTtftMs}ms
+      {/* Unified 4-Cell AI SLI Hairline Strip */}
+      <StaggerItem>
+      <section
+        aria-label="AI service level indicators"
+        className="border border-white/[0.08] rounded-[10px] overflow-hidden bg-white/[0.06] grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-px"
+      >
+        {sliCells.map((sli) => {
+          const Icon = sli.icon;
+          return (
+            <div
+              key={sli.label}
+              className="bg-[#11131B] px-4 py-3.5 flex items-center justify-between gap-3"
+            >
+              <div className="space-y-0.5 min-w-0">
+                <div className="text-[11px] font-medium text-[#9BA3B5] truncate">{sli.label}</div>
+                <div
+                  className={`text-[17px] font-semibold font-mono tabular-nums tracking-[-0.015em] ${sli.valueClass}`}
+                >
+                  {sli.value}
                 </div>
-                <div className="text-[11px] font-mono tabular-nums text-slate-500">
-                  p95: {overview.aiSlis.p95TtftMs}ms · streaming UX SLI
+                <div className="text-[11px] font-mono tabular-nums text-[#687185] truncate">
+                  {sli.sub}
                 </div>
               </div>
-              <Zap className="w-4 h-4 text-[#38BDF8] shrink-0" />
+              <Icon className={`w-4 h-4 shrink-0 ${sli.iconClass}`} aria-hidden="true" />
             </div>
+          );
+        })}
+      </section>
+      </StaggerItem>
 
-            <div className="bg-[#151C2C] border border-[#263247] rounded-lg p-4 flex items-center justify-between gap-3">
-              <div className="space-y-1 min-w-0">
-                <div className="text-xs text-slate-400">Generation Throughput</div>
-                <div className="text-lg font-bold font-mono tabular-nums text-[#8B5CF6]">
-                  {overview.aiSlis.avgTokensPerSec} tok/s
-                </div>
-                <div className="text-[11px] text-slate-500">
-                  llm_output_tokens_per_second
-                </div>
-              </div>
-              <Activity className="w-4 h-4 text-[#8B5CF6] shrink-0" />
-            </div>
+      {/* Multi-Provider Topology & Interactive Probe */}
+      <StaggerItem>
+        <LivePipelineConsole />
+      </StaggerItem>
 
-            <div className="bg-[#151C2C] border border-[#263247] rounded-lg p-4 flex items-center justify-between gap-3">
-              <div className="space-y-1 min-w-0">
-                <div className="text-xs text-slate-400">Guardrail Pass Rate</div>
-                <div className="text-lg font-bold font-mono tabular-nums text-[#22C55E]">
-                  {overview.aiSlis.guardrailPassRatePct.toFixed(1)}%
-                </div>
-                <div className="text-[11px] font-mono tabular-nums text-slate-500">
-                  {overview.aiSlis.guardrailFlaggedCount} flagged (PII / schema / refusal)
-                </div>
-              </div>
-              <ShieldCheck className="w-4 h-4 text-[#22C55E] shrink-0" />
-            </div>
-
-            <div className="bg-[#151C2C] border border-[#263247] rounded-lg p-4 flex items-center justify-between gap-3">
-              <div className="space-y-1 min-w-0">
-                <div className="text-xs text-slate-400">Failed-Call Token Waste</div>
-                <div className="text-lg font-bold font-mono tabular-nums text-[#F97316]">
-                  {formatCompactNumber(overview.aiSlis.wastedTokens)} tok
-                </div>
-                <div className="text-[11px] font-mono tabular-nums text-slate-500">
-                  Est. waste:{' '}
-                  {formatCurrency(
-                    overview.aiSlis.wastedCostUsd,
-                    overview.aiSlis.wastedCostInr,
-                    settings.currency
-                  )}
-                </div>
-              </div>
-              <Flame className="w-4 h-4 text-[#F97316] shrink-0" />
-            </div>
-          </div>
-
-          {overview.pipelineStats && (
-            <div className="bg-[#151C2C] border border-[#263247] rounded-lg px-4 py-2.5 flex flex-wrap items-center justify-between gap-3 text-xs">
-              <div className="flex flex-wrap items-center gap-x-5 gap-y-1 text-slate-400">
-                <span className="font-semibold text-slate-200">Live Instrumentation Pipeline</span>
-                <span>
-                  Prometheus samples:{' '}
-                  <strong className="font-mono tabular-nums text-white">
-                    {formatNumber(overview.pipelineStats.prometheusObservations)}
-                  </strong>
-                </span>
-                <span>
-                  OTel spans emitted:{' '}
-                  <strong className="font-mono tabular-nums text-[#8B5CF6]">
-                    {formatNumber(overview.pipelineStats.otelSpansEmitted)}
-                  </strong>
-                </span>
-                <span>
-                  Guardrails checked:{' '}
-                  <strong className="font-mono tabular-nums text-[#22C55E]">
-                    {formatNumber(overview.pipelineStats.guardrailsEvaluated)}
-                  </strong>
-                </span>
-                <span>
-                  Secrets redacted:{' '}
-                  <strong className="font-mono tabular-nums text-[#38BDF8]">
-                    {formatNumber(overview.pipelineStats.logsRedacted)}
-                  </strong>
-                </span>
-                <span>
-                  Failover reroutes:{' '}
-                  <strong className="font-mono tabular-nums text-[#F97316]">
-                    {formatNumber(overview.pipelineStats.failoverReroutes)}
-                  </strong>
-                </span>
-              </div>
-              <button
-                onClick={() => setMetricsModalOpen(true)}
-                className="text-xs font-medium text-[#38BDF8] hover:underline whitespace-nowrap"
-              >
-                Inspect /metrics →
-              </button>
-            </div>
-          )}
-        </section>
-      )}
-
-      {/* Row 1: Request Volume Over Time & Latency Distribution */}
+      {/* Row 1 Charts: Volume & Latency */}
       <section className="grid grid-cols-1 lg:grid-cols-2 gap-4">
-        {/* A. Request Volume Over Time */}
-        <div className="bg-[#151C2C] border border-[#263247] rounded-lg p-5 space-y-4">
-          <div className="flex items-center justify-between">
-            <div>
-              <h2 className="text-sm font-semibold text-white">Request Volume Over Time</h2>
-              <p className="text-xs text-slate-400 mt-0.5">
-                Successful vs failed inference calls · window {timeRange}
-              </p>
-            </div>
-            <span className="text-xs font-mono text-slate-400">
-              {settings.demoMode ? 'Simulated' : 'Live'}
-            </span>
-          </div>
-          <div className="h-64">
+        <Panel>
+          <PanelHeader
+            title="Request Volume Over Time"
+            description={`Successful vs failed inference calls · window ${timeRange}`}
+            right={
+              <span className="text-[11px] font-mono text-[#687185] uppercase">
+                {overview.dataState}
+              </span>
+            }
+          />
+          <div className="p-4 sm:p-5 h-[272px]">
             <ResponsiveContainer width="100%" height="100%">
-              <LineChart data={timeSeries} margin={{ top: 5, right: 12, left: -12, bottom: 0 }}>
-                <CartesianGrid strokeDasharray="3 3" stroke="#263247" vertical={false} />
-                <XAxis dataKey="label" stroke="#64748B" fontSize={11} tickLine={false} />
-                <YAxis stroke="#64748B" fontSize={11} tickLine={false} />
-                <Tooltip contentStyle={TOOLTIP_STYLE} />
-                <Legend wrapperStyle={{ fontSize: '12px' }} />
+              <LineChart data={timeSeries} margin={{ top: 6, right: 10, left: -14, bottom: 0 }}>
+                <CartesianGrid strokeDasharray="3 3" stroke={CHART_GRID_STROKE} vertical={false} />
+                <XAxis
+                  dataKey="label"
+                  stroke={CHART_AXIS_STROKE}
+                  fontSize={11}
+                  tickLine={false}
+                  axisLine={false}
+                />
+                <YAxis
+                  stroke={CHART_AXIS_STROKE}
+                  fontSize={11}
+                  tickLine={false}
+                  axisLine={false}
+                />
+                <Tooltip contentStyle={CHART_TOOLTIP_STYLE} />
+                <Legend wrapperStyle={{ fontSize: '12px', color: '#9BA3B5' }} />
                 <Line
                   type="monotone"
                   dataKey="successCount"
                   name="Successful"
-                  stroke="#8B5CF6"
+                  stroke="#7C6FF7"
                   strokeWidth={2}
                   dot={false}
                 />
@@ -687,27 +755,33 @@ export function OverviewPage() {
               </LineChart>
             </ResponsiveContainer>
           </div>
-        </div>
+        </Panel>
 
-        {/* B. Latency Distribution (p50, p95, p99) */}
-        <div className="bg-[#151C2C] border border-[#263247] rounded-lg p-5 space-y-4">
-          <div className="flex items-center justify-between">
-            <div>
-              <h2 className="text-sm font-semibold text-white">Latency Distribution (ms)</h2>
-              <p className="text-xs text-slate-400 mt-0.5">
-                Percentile response times: p50 median · p95 · p99 tail latency
-              </p>
-            </div>
-            <span className="text-xs font-mono text-slate-400">ms</span>
-          </div>
-          <div className="h-64">
+        <Panel>
+          <PanelHeader
+            title="Latency Percentiles (ms)"
+            description="p50 median · p95 · p99 tail latency"
+            right={<span className="text-[11px] font-mono text-[#687185]">ms</span>}
+          />
+          <div className="p-4 sm:p-5 h-[272px]">
             <ResponsiveContainer width="100%" height="100%">
-              <LineChart data={timeSeries} margin={{ top: 5, right: 12, left: -8, bottom: 0 }}>
-                <CartesianGrid strokeDasharray="3 3" stroke="#263247" vertical={false} />
-                <XAxis dataKey="label" stroke="#64748B" fontSize={11} tickLine={false} />
-                <YAxis stroke="#64748B" fontSize={11} tickLine={false} />
-                <Tooltip contentStyle={TOOLTIP_STYLE} />
-                <Legend wrapperStyle={{ fontSize: '12px' }} />
+              <LineChart data={timeSeries} margin={{ top: 6, right: 10, left: -10, bottom: 0 }}>
+                <CartesianGrid strokeDasharray="3 3" stroke={CHART_GRID_STROKE} vertical={false} />
+                <XAxis
+                  dataKey="label"
+                  stroke={CHART_AXIS_STROKE}
+                  fontSize={11}
+                  tickLine={false}
+                  axisLine={false}
+                />
+                <YAxis
+                  stroke={CHART_AXIS_STROKE}
+                  fontSize={11}
+                  tickLine={false}
+                  axisLine={false}
+                />
+                <Tooltip contentStyle={CHART_TOOLTIP_STYLE} />
+                <Legend wrapperStyle={{ fontSize: '12px', color: '#9BA3B5' }} />
                 <Line
                   type="monotone"
                   dataKey="p50Ms"
@@ -720,7 +794,7 @@ export function OverviewPage() {
                   type="monotone"
                   dataKey="p95Ms"
                   name="p95"
-                  stroke="#F97316"
+                  stroke="#F59E0B"
                   strokeWidth={2}
                   dot={false}
                 />
@@ -729,44 +803,48 @@ export function OverviewPage() {
                   dataKey="p99Ms"
                   name="p99"
                   stroke="#EF4444"
-                  strokeWidth={1.8}
+                  strokeWidth={1.75}
                   strokeDasharray="4 3"
                   dot={false}
                 />
               </LineChart>
             </ResponsiveContainer>
           </div>
-        </div>
+        </Panel>
       </section>
 
-      {/* Row 2: Token Consumption & Cost Over Time */}
+      {/* Row 2 Charts: Tokens & Cost by 4 Providers */}
       <section className="grid grid-cols-1 lg:grid-cols-2 gap-4">
-        {/* C. Token Consumption */}
-        <div className="bg-[#151C2C] border border-[#263247] rounded-lg p-5 space-y-4">
-          <div className="flex items-center justify-between">
-            <div>
-              <h2 className="text-sm font-semibold text-white">Token Consumption</h2>
-              <p className="text-xs text-slate-400 mt-0.5">
-                Input prompt tokens vs output completion tokens
-              </p>
-            </div>
-            <span className="text-xs font-mono tabular-nums text-slate-400">
-              {formatCompactNumber(kpis.totalTokens)} total
-            </span>
-          </div>
-          <div className="h-64">
+        <Panel>
+          <PanelHeader
+            title="Token Consumption"
+            description="Input vs output tokens"
+            right={
+              <span className="text-[11px] font-mono tabular-nums text-[#9BA3B5]">
+                {formatCompactNumber(kpis.totalTokens)} total
+              </span>
+            }
+          />
+          <div className="p-4 sm:p-5 h-[272px]">
             <ResponsiveContainer width="100%" height="100%">
-              <AreaChart data={timeSeries} margin={{ top: 5, right: 12, left: -8, bottom: 0 }}>
-                <CartesianGrid strokeDasharray="3 3" stroke="#263247" vertical={false} />
-                <XAxis dataKey="label" stroke="#64748B" fontSize={11} tickLine={false} />
-                <YAxis
-                  stroke="#64748B"
+              <AreaChart data={timeSeries} margin={{ top: 6, right: 10, left: -10, bottom: 0 }}>
+                <CartesianGrid strokeDasharray="3 3" stroke={CHART_GRID_STROKE} vertical={false} />
+                <XAxis
+                  dataKey="label"
+                  stroke={CHART_AXIS_STROKE}
                   fontSize={11}
                   tickLine={false}
+                  axisLine={false}
+                />
+                <YAxis
+                  stroke={CHART_AXIS_STROKE}
+                  fontSize={11}
+                  tickLine={false}
+                  axisLine={false}
                   tickFormatter={(v) => formatCompactNumber(v)}
                 />
-                <Tooltip contentStyle={TOOLTIP_STYLE} />
-                <Legend wrapperStyle={{ fontSize: '12px' }} />
+                <Tooltip contentStyle={CHART_TOOLTIP_STYLE} />
+                <Legend wrapperStyle={{ fontSize: '12px', color: '#9BA3B5' }} />
                 <Area
                   type="monotone"
                   dataKey="inputTokens"
@@ -774,81 +852,82 @@ export function OverviewPage() {
                   stackId="1"
                   stroke="#38BDF8"
                   fill="#38BDF8"
-                  fillOpacity={0.22}
+                  fillOpacity={0.18}
                 />
                 <Area
                   type="monotone"
                   dataKey="outputTokens"
                   name="Output Tokens"
                   stackId="1"
-                  stroke="#8B5CF6"
-                  fill="#8B5CF6"
-                  fillOpacity={0.28}
+                  stroke="#7C6FF7"
+                  fill="#7C6FF7"
+                  fillOpacity={0.24}
                 />
               </AreaChart>
             </ResponsiveContainer>
           </div>
-        </div>
+        </Panel>
 
-        {/* D. Cost Over Time */}
-        <div className="bg-[#151C2C] border border-[#263247] rounded-lg p-5 space-y-4">
-          <div className="flex items-center justify-between gap-2">
-            <div>
-              <h2 className="text-sm font-semibold text-white">
-                Estimated Cost ({settings.currency})
-              </h2>
-              <p className="text-xs text-slate-400 mt-0.5">
-                Illustrative inference spend breakdown
-              </p>
-            </div>
-            <div className="flex items-center p-0.5 bg-[#0B0F19] border border-[#263247] rounded-md">
-              <button
-                onClick={() => setCostView('provider')}
-                className={`px-2.5 py-1 text-xs rounded ${
-                  costView === 'provider'
-                    ? 'bg-[#1B2435] text-white font-medium'
-                    : 'text-slate-400 hover:text-slate-200'
-                }`}
-              >
-                By Provider
-              </button>
-              <button
-                onClick={() => setCostView('model')}
-                className={`px-2.5 py-1 text-xs rounded ${
-                  costView === 'model'
-                    ? 'bg-[#1B2435] text-white font-medium'
-                    : 'text-slate-400 hover:text-slate-200'
-                }`}
-              >
-                By Model
-              </button>
-            </div>
-          </div>
-
-          <div className="h-64">
+        <Panel>
+          <PanelHeader
+            title={`Estimated Cost (${settings.currency})`}
+            description="OpenAI · Groq · OpenRouter · Ollama"
+            right={
+              <SegmentedControl
+                layoutId="overview-cost-view"
+                size="xs"
+                value={costView}
+                onChange={setCostView}
+                options={[
+                  { value: 'provider', label: 'By Provider' },
+                  { value: 'model', label: 'By Model' },
+                ]}
+              />
+            }
+          />
+          <div className="p-4 sm:p-5 h-[272px]">
             <ResponsiveContainer width="100%" height="100%">
               {costView === 'provider' ? (
-                <AreaChart data={costSeries} margin={{ top: 5, right: 12, left: -12, bottom: 0 }}>
-                  <CartesianGrid strokeDasharray="3 3" stroke="#263247" vertical={false} />
-                  <XAxis dataKey="label" stroke="#64748B" fontSize={11} tickLine={false} />
-                  <YAxis stroke="#64748B" fontSize={11} tickLine={false} />
-                  <Tooltip contentStyle={TOOLTIP_STYLE} />
-                  <Legend wrapperStyle={{ fontSize: '12px' }} />
+                <AreaChart data={costSeries} margin={{ top: 6, right: 10, left: -14, bottom: 0 }}>
+                  <CartesianGrid strokeDasharray="3 3" stroke={CHART_GRID_STROKE} vertical={false} />
+                  <XAxis
+                    dataKey="label"
+                    stroke={CHART_AXIS_STROKE}
+                    fontSize={11}
+                    tickLine={false}
+                    axisLine={false}
+                  />
+                  <YAxis
+                    stroke={CHART_AXIS_STROKE}
+                    fontSize={11}
+                    tickLine={false}
+                    axisLine={false}
+                  />
+                  <Tooltip contentStyle={CHART_TOOLTIP_STYLE} />
+                  <Legend wrapperStyle={{ fontSize: '12px', color: '#9BA3B5' }} />
                   <Area
                     type="monotone"
                     dataKey="OpenAI"
                     stackId="c"
-                    stroke="#8B5CF6"
-                    fill="#8B5CF6"
-                    fillOpacity={0.25}
+                    stroke="#7C6FF7"
+                    fill="#7C6FF7"
+                    fillOpacity={0.22}
                   />
                   <Area
                     type="monotone"
-                    dataKey="Anthropic"
+                    dataKey="Groq"
                     stackId="c"
-                    stroke="#F97316"
-                    fill="#F97316"
-                    fillOpacity={0.25}
+                    stroke="#38BDF8"
+                    fill="#38BDF8"
+                    fillOpacity={0.22}
+                  />
+                  <Area
+                    type="monotone"
+                    dataKey="OpenRouter"
+                    stackId="c"
+                    stroke="#F59E0B"
+                    fill="#F59E0B"
+                    fillOpacity={0.22}
                   />
                   <Area
                     type="monotone"
@@ -856,68 +935,105 @@ export function OverviewPage() {
                     stackId="c"
                     stroke="#22C55E"
                     fill="#22C55E"
-                    fillOpacity={0.25}
+                    fillOpacity={0.22}
                   />
                 </AreaChart>
               ) : (
-                <BarChart data={costByModelChart} margin={{ top: 5, right: 12, left: -12, bottom: 0 }}>
-                  <CartesianGrid strokeDasharray="3 3" stroke="#263247" vertical={false} />
-                  <XAxis dataKey="model" stroke="#64748B" fontSize={11} tickLine={false} />
-                  <YAxis stroke="#64748B" fontSize={11} tickLine={false} />
-                  <Tooltip contentStyle={TOOLTIP_STYLE} />
-                  <Bar dataKey="cost" name={`Est. Cost (${settings.currency})`} fill="#F97316" radius={[4, 4, 0, 0]} />
+                <BarChart
+                  data={costByModelChart}
+                  margin={{ top: 6, right: 10, left: -14, bottom: 0 }}
+                >
+                  <CartesianGrid strokeDasharray="3 3" stroke={CHART_GRID_STROKE} vertical={false} />
+                  <XAxis
+                    dataKey="model"
+                    stroke={CHART_AXIS_STROKE}
+                    fontSize={11}
+                    tickLine={false}
+                    axisLine={false}
+                  />
+                  <YAxis
+                    stroke={CHART_AXIS_STROKE}
+                    fontSize={11}
+                    tickLine={false}
+                    axisLine={false}
+                  />
+                  <Tooltip contentStyle={CHART_TOOLTIP_STYLE} />
+                  <Bar
+                    dataKey="cost"
+                    name={`Est. Cost (${settings.currency})`}
+                    fill="#F59E0B"
+                    radius={[4, 4, 0, 0]}
+                  />
                 </BarChart>
               )}
             </ResponsiveContainer>
           </div>
-        </div>
+        </Panel>
       </section>
 
-      {/* Row 3: Model Performance Comparison & Request Success vs Failure Donut */}
+      {/* Row 3: Model Comparison + Outcome Donut */}
       <section className="grid grid-cols-1 lg:grid-cols-3 gap-4">
-        {/* E. Model Performance Comparison */}
-        <div className="lg:col-span-2 bg-[#151C2C] border border-[#263247] rounded-lg p-5 space-y-4">
-          <div className="flex items-center justify-between">
-            <div>
-              <h2 className="text-sm font-semibold text-white">Model Performance Comparison</h2>
-              <p className="text-xs text-slate-400 mt-0.5">
-                Average vs p95 latency across GPT, Claude, and Llama models
-              </p>
-            </div>
-            <button
-              onClick={() => setActiveSection('compare')}
-              className="text-xs font-medium text-[#8B5CF6] hover:text-[#A78BFA] inline-flex items-center gap-1"
-            >
-              Run Prompt Compare
-              <ArrowUpRight className="w-3.5 h-3.5" />
-            </button>
-          </div>
-
-          <div className="h-64">
+        <Panel className="lg:col-span-2">
+          <PanelHeader
+            title="Model Performance Comparison"
+            description="Average vs p95 latency across active models"
+            right={
+              <button
+                type="button"
+                onClick={() => setActiveSection('compare')}
+                className="text-xs font-medium text-[#9B90FF] hover:text-[#B8B0FF] inline-flex items-center gap-1 transition-colors"
+              >
+                Compare Models
+                <ArrowUpRight className="w-3.5 h-3.5" />
+              </button>
+            }
+          />
+          <div className="p-4 sm:p-5 h-[264px]">
             <ResponsiveContainer width="100%" height="100%">
-              <BarChart data={modelComparison} margin={{ top: 5, right: 12, left: -8, bottom: 0 }}>
-                <CartesianGrid strokeDasharray="3 3" stroke="#263247" vertical={false} />
-                <XAxis dataKey="model" stroke="#64748B" fontSize={11} tickLine={false} />
-                <YAxis stroke="#64748B" fontSize={11} tickLine={false} />
-                <Tooltip contentStyle={TOOLTIP_STYLE} />
-                <Legend wrapperStyle={{ fontSize: '12px' }} />
-                <Bar dataKey="avgLatencyMs" name="Avg Latency (ms)" fill="#38BDF8" radius={[4, 4, 0, 0]} />
-                <Bar dataKey="p95LatencyMs" name="p95 Latency (ms)" fill="#8B5CF6" radius={[4, 4, 0, 0]} />
+              <BarChart
+                data={modelComparison}
+                margin={{ top: 6, right: 10, left: -10, bottom: 0 }}
+              >
+                <CartesianGrid strokeDasharray="3 3" stroke={CHART_GRID_STROKE} vertical={false} />
+                <XAxis
+                  dataKey="model"
+                  stroke={CHART_AXIS_STROKE}
+                  fontSize={11}
+                  tickLine={false}
+                  axisLine={false}
+                />
+                <YAxis
+                  stroke={CHART_AXIS_STROKE}
+                  fontSize={11}
+                  tickLine={false}
+                  axisLine={false}
+                />
+                <Tooltip contentStyle={CHART_TOOLTIP_STYLE} />
+                <Legend wrapperStyle={{ fontSize: '12px', color: '#9BA3B5' }} />
+                <Bar
+                  dataKey="avgLatencyMs"
+                  name="Avg Latency (ms)"
+                  fill="#38BDF8"
+                  radius={[4, 4, 0, 0]}
+                />
+                <Bar
+                  dataKey="p95LatencyMs"
+                  name="p95 Latency (ms)"
+                  fill="#7C6FF7"
+                  radius={[4, 4, 0, 0]}
+                />
               </BarChart>
             </ResponsiveContainer>
           </div>
-        </div>
+        </Panel>
 
-        {/* F. Request Success vs Failure Donut */}
-        <div className="bg-[#151C2C] border border-[#263247] rounded-lg p-5 flex flex-col justify-between">
-          <div>
-            <h2 className="text-sm font-semibold text-white">Request Success vs Failure</h2>
-            <p className="text-xs text-slate-400 mt-0.5">
-              Observed HTTP 200 vs 4xx/5xx outcomes
-            </p>
-          </div>
+        <Panel className="flex flex-col justify-between">
+          <PanelHeader
+            title="Request Outcome Split"
+            description="HTTP 200 vs 4xx/5xx outcomes"
+          />
 
-          <div className="relative h-52 my-2">
+          <div className="relative h-48 px-4 my-2">
             <ResponsiveContainer width="100%" height="100%">
               <PieChart>
                 <Pie
@@ -926,8 +1042,8 @@ export function OverviewPage() {
                   nameKey="name"
                   cx="50%"
                   cy="50%"
-                  innerRadius={58}
-                  outerRadius={78}
+                  innerRadius={56}
+                  outerRadius={74}
                   paddingAngle={2}
                   stroke="none"
                 >
@@ -935,78 +1051,159 @@ export function OverviewPage() {
                     <Cell key={entry.name} fill={entry.color} />
                   ))}
                 </Pie>
-                <Tooltip contentStyle={TOOLTIP_STYLE} />
+                <Tooltip contentStyle={CHART_TOOLTIP_STYLE} />
               </PieChart>
             </ResponsiveContainer>
             <div className="absolute inset-0 flex flex-col items-center justify-center pointer-events-none">
-              <span className="text-2xl font-bold font-mono tabular-nums text-white">
-                {successVsFailure.successPct.toFixed(2)}%
+              <span className="text-[22px] font-semibold font-mono tabular-nums text-[#F3F4F8] tracking-[-0.02em]">
+                {successVsFailure.successPct.toFixed(1)}%
               </span>
-              <span className="text-[11px] text-slate-400">Success Rate</span>
+              <span className="text-[11px] text-[#9BA3B5]">Success</span>
             </div>
           </div>
 
-          <div className="grid grid-cols-2 gap-3 pt-3 border-t border-[#263247] text-xs">
-            <div>
-              <div className="text-slate-400">Successful</div>
+          <div className="grid grid-cols-2 divide-x divide-white/[0.075] border-t border-white/[0.075] bg-[#0D0F16]/60 text-xs">
+            <div className="px-4 py-3">
+              <div className="text-[#9BA3B5]">Successful</div>
               <div className="font-mono tabular-nums text-sm font-semibold text-[#22C55E] mt-0.5">
                 {formatNumber(successVsFailure.successCount)}
               </div>
             </div>
-            <div>
-              <div className="text-slate-400">Failed</div>
+            <div className="px-4 py-3">
+              <div className="text-[#9BA3B5]">Failed</div>
               <div className="font-mono tabular-nums text-sm font-semibold text-[#EF4444] mt-0.5">
-                {formatNumber(successVsFailure.failureCount)} ({successVsFailure.failurePct.toFixed(2)}%)
+                {formatNumber(successVsFailure.failureCount)}
               </div>
             </div>
           </div>
-        </div>
+        </Panel>
       </section>
 
-      {/* Interactive Demo Walkthrough Playbook */}
-      <section className="bg-[#151C2C] border border-[#263247] rounded-lg p-4 flex flex-col lg:flex-row lg:items-center justify-between gap-3 text-xs">
-        <div className="space-y-0.5">
-          <div className="text-slate-100 font-semibold">Interactive Demo Playbook</div>
-          <p className="text-slate-400">
-            Walk through a full AI reliability workflow: test guardrails, break Anthropic, auto-failover to local ₹0 Llama 3.1, and compare models.
-          </p>
-        </div>
-        <div className="flex flex-wrap items-center gap-2 shrink-0">
-          <button
-            onClick={() => runLiveProbe({ scenario: 'pii_leak' })}
-            className="px-3 py-1.5 font-medium rounded-md bg-[#1B2435] hover:bg-[#263247] text-[#FACC15] border border-[#263247] transition-colors whitespace-nowrap"
-          >
-            1. Test PII Guardrail
-          </button>
-          <button
-            onClick={simulateIncident}
-            disabled={incidentActive}
-            className="px-3 py-1.5 font-medium rounded-md bg-[#F97316] hover:bg-[#EA580C] text-[#0B0F19] disabled:opacity-40 transition-colors whitespace-nowrap"
-          >
-            2. Simulate Outage
-          </button>
-          <button
-            onClick={() => activateAutoFailover('llama-3.1')}
-            disabled={!incidentActive}
-            className="px-3 py-1.5 font-medium rounded-md bg-[#38BDF8] hover:bg-[#0EA5E9] text-[#0B0F19] disabled:opacity-40 transition-colors whitespace-nowrap"
-          >
-            3. Auto-Failover (₹0)
-          </button>
-          <button
-            onClick={() => setActiveSection('reliability')}
-            className="px-3 py-1.5 font-medium rounded-md bg-[#8B5CF6] hover:bg-[#7C3AED] text-white transition-colors whitespace-nowrap"
-          >
-            4. Drift · Kill-Switch · Auto-RCA →
-          </button>
-          <button
-            onClick={resetDemoData}
-            className="px-3 py-1.5 font-medium rounded-md bg-[#0B0F19] hover:bg-[#1B2435] text-slate-300 border border-[#263247] inline-flex items-center gap-1.5 transition-colors whitespace-nowrap"
-          >
-            <RotateCcw className="w-3.5 h-3.5" />
-            Reset
-          </button>
-        </div>
+      {/* Operational Signals Row: Recent Failures + Active Alerts */}
+      <section className="grid grid-cols-1 lg:grid-cols-2 gap-4">
+        <Panel>
+          <PanelHeader
+            title="Recent Failures"
+            right={
+              <button
+                type="button"
+                onClick={() => setActiveSection('requests')}
+                className="text-xs font-medium text-[#38BDF8] hover:underline"
+              >
+                All Requests →
+              </button>
+            }
+          />
+          {recentFailures.length === 0 ? (
+            <div className="px-5 py-6 text-xs text-[#687185]">
+              No failed requests in the current window.
+            </div>
+          ) : (
+            <div className="divide-y divide-white/[0.06]">
+              {recentFailures.map((req) => (
+                <button
+                  key={req.id}
+                  type="button"
+                  onClick={() => navigateToTrace(req.traceId)}
+                  className="w-full px-5 py-3 text-left hover:bg-white/[0.025] transition-colors flex items-center justify-between gap-3 text-xs"
+                >
+                  <div className="min-w-0">
+                    <div className="font-mono text-[#E2E6F0] truncate">
+                      {providerDisplayName(req.provider)} · {req.model}
+                    </div>
+                    <div className="text-[11px] text-[#EF4444] truncate mt-0.5">
+                      HTTP {req.httpStatus} · {req.errorType || 'error'}
+                    </div>
+                  </div>
+                  <span className="font-mono tabular-nums text-[#9BA3B5] shrink-0">
+                    {formatLatencyMs(req.latencyMs)}
+                  </span>
+                </button>
+              ))}
+            </div>
+          )}
+        </Panel>
+
+        <Panel>
+          <PanelHeader
+            title="Active Alerts"
+            right={
+              <button
+                type="button"
+                onClick={() => setActiveSection('alerts')}
+                className="text-xs font-medium text-[#38BDF8] hover:underline"
+              >
+                Alert Rules →
+              </button>
+            }
+          />
+          {firingAlerts.length === 0 ? (
+            <div className="px-5 py-6 text-xs text-[#22C55E]">
+              All alert rules are currently clear.
+            </div>
+          ) : (
+            <div className="divide-y divide-white/[0.06]">
+              {firingAlerts.map((ev) => (
+                <div key={ev.id} className="px-5 py-3 text-xs space-y-0.5">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="font-medium text-[#F3F4F8] truncate">{ev.ruleName}</span>
+                    <span className="font-mono text-[11px] uppercase text-[#EF4444] shrink-0">
+                      {ev.severity}
+                    </span>
+                  </div>
+                  <div className="text-[11px] text-[#9BA3B5]">{ev.message}</div>
+                </div>
+              ))}
+            </div>
+          )}
+        </Panel>
       </section>
-    </div>
+
+      {/* Demo Playbook only shown in Demo Mode */}
+      {settings.demoMode && (
+        <Panel padded className="flex flex-col lg:flex-row lg:items-center justify-between gap-4">
+          <div className="space-y-0.5">
+            <div className="text-[13px] font-semibold text-[#F3F4F8]">Demo Mode Walkthrough</div>
+            <p className="text-xs text-[#9BA3B5]">
+              Test PII guardrails, simulate an OpenRouter timeout outage, engage circuit-breaker
+              failover, and inspect AI or deterministic RCA.
+            </p>
+          </div>
+          <div className="flex flex-wrap items-center gap-2 shrink-0">
+            <Button
+              variant="secondary"
+              size="sm"
+              onClick={() => runLiveProbe({ scenario: 'pii_leak' })}
+            >
+              1. PII Guardrail
+            </Button>
+            <Button
+              variant="warning"
+              size="sm"
+              onClick={simulateIncident}
+              disabled={incidentActive}
+            >
+              2. Simulate Outage
+            </Button>
+            <Button
+              variant="secondary"
+              size="sm"
+              onClick={() => activateFailover('ollama')}
+              disabled={!incidentActive}
+              className="border-[#38BDF8]/30 text-[#38BDF8]"
+            >
+              3. Failover → Ollama
+            </Button>
+            <Button variant="primary" size="sm" onClick={() => setActiveSection('reliability')}>
+              4. Reliability &amp; RCA →
+            </Button>
+            <Button variant="ghost" size="sm" onClick={resetIncident}>
+              <RotateCcw className="w-3.5 h-3.5" />
+              Reset
+            </Button>
+          </div>
+        </Panel>
+      )}
+    </StaggerGroup>
   );
 }

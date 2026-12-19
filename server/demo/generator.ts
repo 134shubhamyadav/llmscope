@@ -1,502 +1,342 @@
+import crypto from 'node:crypto';
 import type {
-  AlertEvent,
-  ComparisonRun,
   Environment,
+  GuardrailSummary,
   LLMRequestRecord,
-  LogEntry,
-  ModelPricing,
   ProviderId,
-  TraceRecord,
-} from '../../src/types/telemetry.ts';
-import { estimateCost } from '../pricing/registry.ts';
-import { createStructuredLog } from '../observability/logger.ts';
-import { emitLLMTrace } from '../observability/tracing.ts';
-import { recordRequestMetrics, resetCustomMetrics, pipelineCounters } from '../observability/metrics.ts';
-import { evaluateGuardrails } from '../observability/guardrails.ts';
+} from '../../src/types/telemetry.js';
+import { PricingRegistry } from '../pricing/registry.js';
 
-/**
- * Deterministic Seeded PRNG (Mulberry32) for repeatable DEMO MODE datasets.
- */
-function mulberry32(seed: number): () => number {
-  let t = seed;
-  return () => {
-    t += 0x6d2b79f5;
-    let r = Math.imul(t ^ (t >>> 15), 1 | t);
-    r ^= r + Math.imul(r ^ (r >>> 7), 61 | r);
-    return ((r ^ (r >>> 14)) >>> 0) / 4294967296;
-  };
-}
-
-const SAMPLE_PROMPTS = [
-  'Summarize incident postmortem root cause for checkout API latency spike.',
-  'Extract structured invoice line items and GST rates from vendor PDF text.',
-  'Generate PromQL alert rule for p99 LLM inference duration > 3.5s.',
-  'Classify customer support ticket priority and suggest routing queue.',
-  'Explain how distributed tracing correlates OpenTelemetry spans with Loki logs.',
-  'Translate onboarding documentation snippet into concise developer guide.',
-  'Review TypeScript middleware for header redaction and timeout safety.',
-  'Draft SQL query plan explanation for slow order aggregation report.',
-];
-
-const MODEL_SPECS: Array<{
+interface ModelProfile {
   provider: ProviderId;
   model: string;
   weight: number;
   baseLatencyMs: number;
-  latencySpread: number;
-  avgInTokens: number;
-  avgOutTokens: number;
-  errorProb: number;
-}> = [
+  latencyJitterMs: number;
+  baseInTokens: number;
+  baseOutTokens: number;
+  errorRate: number;
+  endpoint: string;
+}
+
+const MODEL_PROFILES: ModelProfile[] = [
   {
     provider: 'openai',
     model: 'gpt-4o',
-    weight: 0.34,
-    baseLatencyMs: 1120,
-    latencySpread: 440,
-    avgInTokens: 480,
-    avgOutTokens: 320,
-    errorProb: 0.008,
+    weight: 0.24,
+    baseLatencyMs: 1180,
+    latencyJitterMs: 360,
+    baseInTokens: 420,
+    baseOutTokens: 290,
+    errorRate: 0.014,
+    endpoint: '/v1/chat/completions',
   },
   {
     provider: 'openai',
     model: 'gpt-4o-mini',
     weight: 0.24,
-    baseLatencyMs: 620,
-    latencySpread: 260,
-    avgInTokens: 340,
-    avgOutTokens: 210,
-    errorProb: 0.005,
+    baseLatencyMs: 560,
+    latencyJitterMs: 180,
+    baseInTokens: 320,
+    baseOutTokens: 210,
+    errorRate: 0.008,
+    endpoint: '/v1/chat/completions',
   },
   {
-    provider: 'anthropic',
-    model: 'claude-3-5-sonnet',
-    weight: 0.26,
-    baseLatencyMs: 1310,
-    latencySpread: 480,
-    avgInTokens: 540,
-    avgOutTokens: 390,
-    errorProb: 0.011,
+    provider: 'groq',
+    model: 'llama-3.3-70b-versatile',
+    weight: 0.2,
+    baseLatencyMs: 320,
+    latencyJitterMs: 120,
+    baseInTokens: 460,
+    baseOutTokens: 310,
+    errorRate: 0.018,
+    endpoint: '/openai/v1/chat/completions',
+  },
+  {
+    provider: 'openrouter',
+    model: 'openai/gpt-4o-mini',
+    weight: 0.16,
+    baseLatencyMs: 840,
+    latencyJitterMs: 260,
+    baseInTokens: 380,
+    baseOutTokens: 240,
+    errorRate: 0.02,
+    endpoint: '/api/v1/chat/completions',
   },
   {
     provider: 'ollama',
-    model: 'llama-3.1',
+    model: 'llama3.1',
     weight: 0.16,
-    baseLatencyMs: 1680,
-    latencySpread: 620,
-    avgInTokens: 410,
-    avgOutTokens: 270,
-    errorProb: 0.015,
+    baseLatencyMs: 710,
+    latencyJitterMs: 210,
+    baseInTokens: 340,
+    baseOutTokens: 220,
+    errorRate: 0.009,
+    endpoint: '/api/chat',
   },
 ];
 
-export interface GeneratedDemoDataset {
-  requests: LLMRequestRecord[];
-  traces: TraceRecord[];
-  logs: LogEntry[];
-  alertEvents: AlertEvent[];
-  comparisonHistory: ComparisonRun[];
+const SAMPLE_PROMPT_SUMMARIES = [
+  'Summarize microservices distributed tracing architecture for SRE onboarding',
+  'Classify customer support ticket priority and extract JSON fields',
+  'Explain Prometheus PromQL histogram_quantile for p95 latency alerts',
+  'Draft SQL query optimization notes for high-cardinality observability tables',
+  'Analyze deployment rollout logs for gateway retry anomalies',
+  'Generate unit test edge cases for OpenTelemetry span context propagation',
+  'Compare token streaming TTFT behavior across Groq LPU and OpenAI GPT-4o',
+  'Convert structured incident timeline into postmortem action items',
+];
+
+function randInt(min: number, max: number): number {
+  return Math.floor(Math.random() * (max - min + 1)) + min;
 }
 
-export function generateDeterministicDemoDataset(
-  pricing: ModelPricing[],
-  usdToInr: number
-): GeneratedDemoDataset {
-  resetCustomMetrics();
+function pickProfile(): ModelProfile {
+  const r = Math.random();
+  let acc = 0;
+  for (const p of MODEL_PROFILES) {
+    acc += p.weight;
+    if (r <= acc) return p;
+  }
+  return MODEL_PROFILES[0];
+}
 
-  const rand = mulberry32(4202026);
-  const nowMs = Date.now();
-  const requests: LLMRequestRecord[] = [];
-  const traces: TraceRecord[] = [];
-  const logs: LogEntry[] = [];
+export function generateDemoDataset(
+  pricing: PricingRegistry,
+  usdToInrRate: number,
+  count = 160
+): LLMRequestRecord[] {
+  const now = Date.now();
+  const windowMs = 24 * 60 * 60 * 1000;
+  const records: LLMRequestRecord[] = [];
 
-  // Generate 160 rich inspectable requests distributed across the last 7 days
-  // with denser concentration in the last 24h and 1h so every time range filter has data.
-  const totalCount = 160;
-
-  for (let i = 0; i < totalCount; i += 1) {
-    // Distribute timestamps smoothly across 15m, 1h, 6h, 24h, 7d
-    let offsetMs: number;
-    if (i < 24) {
-      offsetMs = Math.round((i / 24) * 14 * 60 * 1000) + Math.round(rand() * 25_000);
-    } else if (i < 52) {
-      offsetMs = 15 * 60 * 1000 + Math.round(((i - 24) / 28) * 44 * 60 * 1000);
-    } else if (i < 88) {
-      offsetMs = 60 * 60 * 1000 + Math.round(((i - 52) / 36) * 5 * 3600 * 1000);
-    } else if (i < 126) {
-      offsetMs = 6 * 3600 * 1000 + Math.round(((i - 88) / 38) * 18 * 3600 * 1000);
-    } else {
-      offsetMs = 24 * 3600 * 1000 + Math.round(((i - 126) / 34) * 6 * 86_400_000);
-    }
-
-    const timestamp = new Date(nowMs - offsetMs).toISOString();
-
-    // Weighted model selection
-    const r = rand();
-    let acc = 0;
-    let spec = MODEL_SPECS[0];
-    for (const candidate of MODEL_SPECS) {
-      acc += candidate.weight;
-      if (r <= acc) {
-        spec = candidate;
-        break;
-      }
-    }
-
-    const envRoll = rand();
+  for (let i = 0; i < count; i++) {
+    const profile = pickProfile();
+    const ageMs = Math.round(Math.pow(i / count, 1.35) * windowMs) + randInt(0, 45_000);
+    const timestamp = new Date(now - ageMs).toISOString();
+    const envRoll = Math.random();
     const environment: Environment =
-      envRoll < 0.68 ? 'production' : envRoll < 0.88 ? 'staging' : 'development';
+      envRoll < 0.7 ? 'production' : envRoll < 0.88 ? 'staging' : 'development';
 
-    // ~0.92% baseline error rate across dataset (about 2 errors in 160 requests)
-    const isError = i === 18 || i === 74;
-    const errorType = isError
-      ? i === 18
-        ? 'rate_limit'
-        : 'provider_timeout'
-      : null;
-    const errorMessage = isError
-      ? i === 18
-        ? 'Upstream HTTP 429 rate limit exceeded on burst window.'
-        : 'Upstream model gateway timeout after 4200ms.'
-      : null;
-
+    const isError = Math.random() < profile.errorRate;
+    const isSlow = !isError && Math.random() < 0.05;
     const latencyMs = isError
-      ? i === 18
-        ? 410
-        : 4230
-      : Math.max(
-          220,
-          Math.round(spec.baseLatencyMs + (rand() - 0.42) * spec.latencySpread)
-        );
+      ? randInt(2900, 5200)
+      : isSlow
+        ? randInt(2600, 3900)
+        : Math.max(
+            140,
+            Math.round(profile.baseLatencyMs + (Math.random() - 0.45) * profile.latencyJitterMs * 2)
+          );
 
-    const inputTokens = Math.max(
-      60,
-      Math.round(spec.avgInTokens * (0.6 + rand() * 0.9))
-    );
-    const outputTokens = isError
-      ? 0
-      : Math.max(40, Math.round(spec.avgOutTokens * (0.55 + rand() * 0.95)));
+    const inputTokens = Math.max(60, profile.baseInTokens + randInt(-140, 260));
+    const outputTokens = isError ? 0 : Math.max(45, profile.baseOutTokens + randInt(-90, 240));
     const totalTokens = inputTokens + outputTokens;
 
-    const cost = estimateCost(
-      pricing,
-      spec.provider,
-      spec.model,
+    const cost = pricing.calculateCost(
+      profile.model,
       inputTokens,
       outputTokens,
-      usdToInr
+      usdToInrRate,
+      profile.provider
     );
 
-    const authAndQueueMs = Math.round(14 + rand() * 24);
-    const promptPrepMs = Math.round(18 + rand() * 32);
-    const postProcessMs = Math.round(20 + rand() * 28);
-    const llmWindow = Math.max(80, latencyMs - authAndQueueMs - promptPrepMs - postProcessMs);
-    const providerTtftMs = Math.round(llmWindow * (0.28 + rand() * 0.14));
-    const providerStreamMs = Math.max(20, llmWindow - providerTtftMs);
-
-    const requestId = `req_${(12840 - i).toString().padStart(5, '0')}`;
-    const promptSummary = SAMPLE_PROMPTS[i % SAMPLE_PROMPTS.length];
+    const authAndQueueMs = randInt(5, 18);
+    const promptPrepMs = randInt(6, 22);
+    const providerSelectionMs = randInt(3, 10);
+    const postProcessMs = randInt(4, 15);
+    const guardrailMs = randInt(6, 18);
+    const providerTotal = Math.max(
+      40,
+      latencyMs - authAndQueueMs - promptPrepMs - providerSelectionMs - postProcessMs - guardrailMs
+    );
+    const providerTtftMs = Math.round(providerTotal * (isError ? 0.92 : 0.28));
+    const providerStreamMs = Math.max(10, providerTotal - providerTtftMs);
     const tokensPerSec =
-      isError || providerStreamMs <= 0
+      isError || outputTokens === 0
         ? 0
-        : Math.round((outputTokens / (providerStreamMs / 1000)) * 10) / 10;
+        : Math.round((outputTokens / Math.max(0.08, providerStreamMs / 1000)) * 10) / 10;
 
-    const guardrailEval = evaluateGuardrails({
-      prompt: promptSummary,
-      responsePreview: isError ? '' : 'Nominal model completion payload.',
-      status: isError ? 'error' : 'success',
-      outputTokens,
-      seedHint: i,
-    });
+    const isGuardrailFlagged = !isError && Math.random() < 0.03;
+    const guardrail: GuardrailSummary = isError
+      ? {
+          status: 'flagged',
+          finishReason: 'timeout',
+          flags: ['upstream_timeout'],
+          checksRun: 4,
+          checksPassed: 3,
+        }
+      : isGuardrailFlagged
+        ? {
+            status: 'flagged',
+            finishReason: 'content_filter',
+            flags: [Math.random() < 0.5 ? 'pii_redacted' : 'json_schema_drift'],
+            checksRun: 4,
+            checksPassed: 3,
+          }
+        : {
+            status: 'pass',
+            finishReason: 'stop',
+            flags: [],
+            checksRun: 4,
+            checksPassed: 4,
+          };
 
-    const traceRecord = emitLLMTrace({
-      requestId,
-      provider: spec.provider,
-      model: spec.model,
-      environment,
-      timestamp,
-      status: isError ? 'error' : 'success',
-      totalDurationMs: latencyMs,
-      inputTokens,
-      outputTokens,
-      estimatedCostInr: cost.inr,
-      estimatedCostUsd: cost.usd,
-      errorType,
-      errorMessage,
-      source: 'demo',
-      guardrail: guardrailEval,
-      timing: {
-        authAndQueueMs,
-        promptPrepMs,
-        providerTtftMs,
-        providerStreamMs,
-        postProcessMs,
+    const errorChoices = [
+      {
+        httpStatus: 429,
+        type: 'rate_limit',
+        msg: `${profile.provider.toUpperCase()} rate limit exceeded (HTTP 429) — retry backoff triggered.`,
       },
-    });
+      {
+        httpStatus: 504,
+        type: 'provider_timeout',
+        msg: `${profile.provider.toUpperCase()} upstream gateway timeout after ${latencyMs}ms.`,
+      },
+      {
+        httpStatus: 503,
+        type: 'provider_http_error',
+        msg: `${profile.provider.toUpperCase()} upstream temporarily overloaded (HTTP 503).`,
+      },
+    ];
+    const pickedErr = errorChoices[randInt(0, errorChoices.length - 1)];
 
-    const record: LLMRequestRecord = {
-      id: requestId,
-      traceId: traceRecord.traceId,
+    records.push({
+      id: `req_${crypto.randomBytes(4).toString('hex')}`,
+      traceId: crypto.randomBytes(16).toString('hex'),
       timestamp,
       environment,
-      provider: spec.provider,
-      model: spec.model,
+      provider: profile.provider,
+      model: profile.model,
       status: isError ? 'error' : 'success',
-      httpStatus: isError ? (i === 18 ? 429 : 504) : 200,
+      httpStatus: isError ? pickedErr.httpStatus : 200,
       latencyMs,
       tokensPerSec,
       inputTokens,
       outputTokens,
       totalTokens,
+      usageSource: 'estimated',
+      retryCount: isError ? 1 : 0,
+      streaming: Math.random() < 0.35,
       estimatedCostUsd: cost.usd,
       estimatedCostInr: cost.inr,
-      errorType,
-      errorMessage,
-      promptSummary,
+      errorType: isError ? pickedErr.type : null,
+      errorMessage: isError ? pickedErr.msg : null,
+      promptSummary: SAMPLE_PROMPT_SUMMARIES[i % SAMPLE_PROMPT_SUMMARIES.length],
       timing: {
         authAndQueueMs,
         promptPrepMs,
+        providerSelectionMs,
         providerTtftMs,
         providerStreamMs,
         postProcessMs,
+        guardrailMs,
       },
-      guardrail: {
-        status: guardrailEval.status,
-        finishReason: guardrailEval.finishReason,
-        flags: guardrailEval.flags,
-        checksRun: guardrailEval.checksRun,
-        checksPassed: guardrailEval.checksPassed,
-      },
+      guardrail,
       failoverFrom: null,
       source: 'demo',
-      endpoint:
-        spec.provider === 'openai'
-          ? '/v1/chat/completions'
-          : spec.provider === 'anthropic'
-            ? '/v1/messages'
-            : '/api/generate',
-    };
-
-    requests.push(record);
-    traces.push(traceRecord);
-
-    // Record real Prometheus metrics for initial seed
-    recordRequestMetrics({
-      provider: record.provider,
-      model: record.model,
-      status: record.status,
-      environment: record.environment,
-      mode: 'demo',
-      latencyMs: record.latencyMs,
-      ttftMs: providerTtftMs,
-      tokensPerSec,
-      inputTokens: record.inputTokens,
-      outputTokens: record.outputTokens,
-      estimatedCostUsd: record.estimatedCostUsd,
-      estimatedCostInr: record.estimatedCostInr,
-      errorType: record.errorType,
-      guardrailStatus: guardrailEval.status,
-      guardrailFlags: guardrailEval.flags,
+      endpoint: profile.endpoint,
     });
-    void pipelineCounters;
-
-    // Generate correlated structured logs (including realistic redaction demonstration)
-    if (isError) {
-      logs.push(
-        createStructuredLog({
-          timestamp,
-          level: 'ERROR',
-          service: 'llmscope-gateway',
-          provider: record.provider,
-          model: record.model,
-          environment: record.environment,
-          requestId: record.id,
-          traceId: record.traceId,
-          message: `Inference request failed (${record.httpStatus}): ${errorMessage} Authorization: Bearer sk-demo-redacted-token-99887766`,
-          attributes: {
-            http_status: record.httpStatus,
-            latency_ms: record.latencyMs,
-            error_type: errorType || 'unknown',
-          },
-          source: 'demo',
-          redactEnabled: true,
-        })
-      );
-    } else if (i < 60) {
-      logs.push(
-        createStructuredLog({
-          timestamp,
-          level: latencyMs > 1800 ? 'WARN' : 'INFO',
-          service: 'llmscope-orchestrator',
-          provider: record.provider,
-          model: record.model,
-          environment: record.environment,
-          requestId: record.id,
-          traceId: record.traceId,
-          message:
-            latencyMs > 1800
-              ? `Slow provider response observed (${latencyMs}ms) for ${record.model}; ttft=${providerTtftMs}ms.`
-              : `Completed inference for ${record.model} in ${latencyMs}ms (${totalTokens} tokens, est. ₹${cost.inr.toFixed(4)}).`,
-          attributes: {
-            latency_ms: latencyMs,
-            input_tokens: inputTokens,
-            output_tokens: outputTokens,
-            ttft_ms: providerTtftMs,
-          },
-          source: 'demo',
-          redactEnabled: true,
-        })
-      );
-      if (i % 7 === 0) {
-        logs.push(
-          createStructuredLog({
-            timestamp,
-            level: 'DEBUG',
-            service: 'llmscope-redactor',
-            provider: record.provider,
-            model: record.model,
-            environment: record.environment,
-            requestId: record.id,
-            traceId: record.traceId,
-            message: `Validated outbound header sanitization for api_key=sk-proj-sample1234567890abcdef prior to upstream dispatch.`,
-            attributes: {
-              policy: 'strict_secret_redaction',
-            },
-            source: 'demo',
-            redactEnabled: true,
-          })
-        );
-      }
-    }
   }
 
-  // Historical resolved alert so alert history is rich immediately
-  const alertEvents: AlertEvent[] = [
-    {
-      id: 'alt_hist_01',
-      ruleId: 'rule-avg-latency',
-      ruleName: 'Elevated Average Latency',
-      severity: 'warning',
-      status: 'resolved',
-      metric: 'avg_latency_ms',
-      observedValue: 2280,
-      threshold: 2000,
-      unit: 'ms',
-      provider: 'anthropic',
-      message: 'Elevated Average Latency: observed 2280 ms exceeded threshold of 2000 ms (resolved after traffic rebalance).',
-      triggeredAt: new Date(nowMs - 4.2 * 3600 * 1000).toISOString(),
-      resolvedAt: new Date(nowMs - 3.9 * 3600 * 1000).toISOString(),
-      source: 'demo',
-    },
-    {
-      id: 'alt_hist_02',
-      ruleId: 'rule-p95-latency',
-      ruleName: 'High p95 Inference Latency',
-      severity: 'info',
-      status: 'resolved',
-      metric: 'p95_latency_ms',
-      observedValue: 3120,
-      threshold: 3000,
-      unit: 'ms',
-      provider: 'ollama',
-      message: 'Local Ollama cold model load pushed p95 latency to 3120 ms before stabilizing.',
-      triggeredAt: new Date(nowMs - 14.5 * 3600 * 1000).toISOString(),
-      resolvedAt: new Date(nowMs - 14.3 * 3600 * 1000).toISOString(),
-      source: 'demo',
-    },
-  ];
+  return records.sort((a, b) => b.timestamp.localeCompare(a.timestamp));
+}
 
-  // Initial Comparison History entry
-  const initialPrompt = 'Explain how distributed tracing works in microservices.';
-  const gptCost = estimateCost(pricing, 'openai', 'gpt-4o', 36, 174, usdToInr);
-  const claudeCost = estimateCost(pricing, 'anthropic', 'claude-3-5-sonnet', 36, 198, usdToInr);
-  const llamaCost = estimateCost(pricing, 'ollama', 'llama-3.1', 36, 152, usdToInr);
+/**
+ * Generates a simulated incident burst targeting OpenRouter (504 upstream gateway timeout spike).
+ */
+export function generateIncidentBurst(
+  pricing: PricingRegistry,
+  usdToInrRate: number,
+  environment: Environment
+): LLMRequestRecord[] {
+  const now = Date.now();
+  const burst: LLMRequestRecord[] = [];
 
-  const comparisonHistory: ComparisonRun[] = [
-    {
-      id: 'cmp_seed_01',
-      timestamp: new Date(nowMs - 38 * 60 * 1000).toISOString(),
-      prompt: initialPrompt,
-      mode: 'demo',
-      results: [
-        {
-          provider: 'openai',
-          model: 'gpt-4o',
-          status: 'success',
-          latencyMs: 1124,
-          inputTokens: 36,
-          outputTokens: 174,
-          totalTokens: 210,
-          estimatedCostUsd: gptCost.usd,
-          estimatedCostInr: gptCost.inr,
-          responsePreview:
-            'Distributed tracing propagates a W3C traceparent header across every microservice hop so spans form a single causal timeline in backends like Grafana Tempo.',
-          errorMessage: null,
-          observedErrorRatePct: 0.8,
-          observedReliabilityPct: 99.2,
-          traceId: traces[0]?.traceId || 'seed-trace-0',
-          requestId: requests[0]?.id || 'req_12840',
-          source: 'demo',
-        },
-        {
-          provider: 'anthropic',
-          model: 'claude-3-5-sonnet',
-          status: 'success',
-          latencyMs: 1295,
-          inputTokens: 36,
-          outputTokens: 198,
-          totalTokens: 234,
-          estimatedCostUsd: claudeCost.usd,
-          estimatedCostInr: claudeCost.inr,
-          responsePreview:
-            'Each microservice records spans linked to a root Trace ID via OpenTelemetry instrumentation, letting engineers correlate request latency with Loki logs and Prometheus histograms.',
-          errorMessage: null,
-          observedErrorRatePct: 1.1,
-          observedReliabilityPct: 98.9,
-          traceId: traces[1]?.traceId || 'seed-trace-1',
-          requestId: requests[1]?.id || 'req_12839',
-          source: 'demo',
-        },
-        {
-          provider: 'ollama',
-          model: 'llama-3.1',
-          status: 'success',
-          latencyMs: 1680,
-          inputTokens: 36,
-          outputTokens: 152,
-          totalTokens: 188,
-          estimatedCostUsd: llamaCost.usd,
-          estimatedCostInr: llamaCost.inr,
-          responsePreview:
-            'Distributed tracing attaches a trace ID to requests crossing microservices, collecting start time, duration, and errors in each span for end-to-end bottleneck analysis.',
-          errorMessage: null,
-          observedErrorRatePct: 1.5,
-          observedReliabilityPct: 98.5,
-          traceId: traces[2]?.traceId || 'seed-trace-2',
-          requestId: requests[2]?.id || 'req_12838',
-          source: 'demo',
-        },
-      ],
-      summary: {
-        fastestModel: 'gpt-4o',
-        lowestCostModel: 'llama-3.1',
-        lowestErrorRateModel: 'gpt-4o',
-        highestReliabilityModel: 'gpt-4o',
-        bestTradeoffModel: 'gpt-4o',
+  for (let i = 0; i < 8; i++) {
+    const isError = i < 6;
+    const latencyMs = isError ? randInt(4400, 6800) : randInt(3200, 4100);
+    const inputTokens = randInt(540, 1180);
+    const outputTokens = isError ? 0 : randInt(160, 420);
+    const cost = pricing.calculateCost(
+      'openai/gpt-4o-mini',
+      inputTokens,
+      outputTokens,
+      usdToInrRate,
+      'openrouter'
+    );
+
+    const authAndQueueMs = randInt(10, 24);
+    const promptPrepMs = randInt(12, 26);
+    const providerSelectionMs = randInt(4, 12);
+    const postProcessMs = randInt(6, 14);
+    const guardrailMs = randInt(8, 16);
+    const providerTotal = Math.max(
+      100,
+      latencyMs - authAndQueueMs - promptPrepMs - providerSelectionMs - postProcessMs - guardrailMs
+    );
+    const providerTtftMs = Math.round(providerTotal * (isError ? 0.94 : 0.45));
+    const providerStreamMs = Math.max(15, providerTotal - providerTtftMs);
+    const tokensPerSec =
+      isError || outputTokens === 0
+        ? 0
+        : Math.round((outputTokens / Math.max(0.1, providerStreamMs / 1000)) * 10) / 10;
+
+    burst.push({
+      id: `req_inc_${crypto.randomBytes(3).toString('hex')}`,
+      traceId: crypto.randomBytes(16).toString('hex'),
+      timestamp: new Date(now - i * 3200).toISOString(),
+      environment,
+      provider: 'openrouter',
+      model: 'openai/gpt-4o-mini',
+      status: isError ? 'error' : 'success',
+      httpStatus: isError ? 504 : 200,
+      latencyMs,
+      tokensPerSec,
+      inputTokens,
+      outputTokens,
+      totalTokens: inputTokens + outputTokens,
+      usageSource: 'estimated',
+      retryCount: isError ? 2 : 1,
+      streaming: false,
+      estimatedCostUsd: cost.usd,
+      estimatedCostInr: cost.inr,
+      errorType: isError ? 'provider_timeout' : null,
+      errorMessage: isError
+        ? `OpenRouter upstream timeout after ${latencyMs}ms (HTTP 504 · simulated incident)`
+        : null,
+      promptSummary:
+        'Production RAG synthesis pipeline — multi-document retrieval context (incident wave)',
+      timing: {
+        authAndQueueMs,
+        promptPrepMs,
+        providerSelectionMs,
+        providerTtftMs,
+        providerStreamMs,
+        postProcessMs,
+        guardrailMs,
       },
-    },
-  ];
+      guardrail: isError
+        ? {
+            status: 'flagged',
+            finishReason: 'timeout',
+            flags: ['upstream_timeout'],
+            checksRun: 4,
+            checksPassed: 3,
+          }
+        : {
+            status: 'pass',
+            finishReason: 'stop',
+            flags: [],
+            checksRun: 4,
+            checksPassed: 4,
+          },
+      failoverFrom: null,
+      source: 'demo',
+      endpoint: '/api/v1/chat/completions',
+    });
+  }
 
-  // Sort newest first
-  requests.sort((a, b) => b.timestamp.localeCompare(a.timestamp));
-  traces.sort((a, b) => b.timestamp.localeCompare(a.timestamp));
-  logs.sort((a, b) => b.timestamp.localeCompare(a.timestamp));
-
-  return {
-    requests,
-    traces,
-    logs,
-    alertEvents,
-    comparisonHistory,
-  };
+  return burst;
 }

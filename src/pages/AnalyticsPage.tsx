@@ -1,5 +1,5 @@
 import { useState } from 'react';
-import { Download, Info, Save } from 'lucide-react';
+import { Download, Save } from 'lucide-react';
 import {
   ResponsiveContainer,
   BarChart,
@@ -14,29 +14,38 @@ import {
 } from 'recharts';
 import { useTelemetry } from '../context/TelemetryContext';
 import {
+  Button,
+  Input,
+  NoticeBanner,
+  PageHeader,
+  Panel,
+  PanelHeader,
+  SegmentedControl,
+  Skeleton,
+  CHART_TOOLTIP_STYLE,
+  CHART_GRID_STROKE,
+  CHART_AXIS_STROKE,
+} from '../components/ui';
+import {
   downloadCsv,
   formatCurrency,
   formatNumber,
   providerDisplayName,
 } from '../utils/format';
 
-const TOOLTIP_STYLE = {
-  backgroundColor: '#111827',
-  borderColor: '#263247',
-  borderRadius: '6px',
-  fontSize: '12px',
-  color: '#E2E8F0',
-};
-
 export function AnalyticsPage() {
   const { overview, pricing, settings, setCurrency, updatePricing } = useTelemetry();
 
-  const [drafts, setDrafts] = useState<
-    Record<string, { input: string; output: string }>
-  >({});
+  const [drafts, setDrafts] = useState<Record<string, { input: string; output: string }>>({});
 
   if (!overview) {
-    return <div className="text-xs text-slate-400">Loading cost analytics…</div>;
+    return (
+      <div className="space-y-4">
+        <Skeleton className="h-12 w-full" />
+        <Skeleton className="h-24 w-full" />
+        <Skeleton className="h-64 w-full" />
+      </div>
+    );
   }
 
   const usdRate = settings.usdToInrRate || 84;
@@ -54,10 +63,14 @@ export function AnalyticsPage() {
       settings.currency === 'INR'
         ? Math.round(pt.openaiCostUsd * usdRate * 100) / 100
         : pt.openaiCostUsd,
-    Anthropic:
+    Groq:
       settings.currency === 'INR'
-        ? Math.round(pt.anthropicCostUsd * usdRate * 100) / 100
-        : pt.anthropicCostUsd,
+        ? Math.round(pt.groqCostUsd * usdRate * 100) / 100
+        : pt.groqCostUsd,
+    OpenRouter:
+      settings.currency === 'INR'
+        ? Math.round(pt.openrouterCostUsd * usdRate * 100) / 100
+        : pt.openrouterCostUsd,
     Total:
       settings.currency === 'INR'
         ? Math.round(pt.totalCostUsd * usdRate * 100) / 100
@@ -86,7 +99,14 @@ export function AnalyticsPage() {
   const handleExportCostCsv = () => {
     downloadCsv(
       `llmscope-cost-analytics-${settings.currency.toLowerCase()}.csv`,
-      ['Provider', 'Model', 'Requests', 'Total Tokens', 'Estimated Cost (USD)', 'Estimated Cost (INR)'],
+      [
+        'Provider',
+        'Model',
+        'Requests',
+        'Total Tokens',
+        'Estimated Cost (USD)',
+        'Estimated Cost (INR)',
+      ],
       overview.modelComparison.map((m) => [
         m.provider,
         m.model,
@@ -99,196 +119,206 @@ export function AnalyticsPage() {
   };
 
   return (
-    <div className="space-y-6">
-      {/* Header */}
-      <div className="flex flex-wrap items-center justify-between gap-4">
-        <div>
-          <h2 className="text-lg font-semibold text-white">Cost Analytics & Token Economics</h2>
-          <p className="text-xs text-slate-400 mt-0.5">
-            Track estimated spend by provider, model, and request using configurable token pricing
-          </p>
-        </div>
-        <div className="flex items-center gap-2.5">
-          <div className="flex items-center p-0.5 bg-[#151C2C] border border-[#263247] rounded-md">
-            <button
-              onClick={() => setCurrency('INR')}
-              className={`px-3 py-1 text-xs font-mono rounded ${
-                settings.currency === 'INR'
-                  ? 'bg-[#1B2435] text-white font-medium'
-                  : 'text-slate-400 hover:text-slate-200'
-              }`}
-            >
-              INR ₹
-            </button>
-            <button
-              onClick={() => setCurrency('USD')}
-              className={`px-3 py-1 text-xs font-mono rounded ${
-                settings.currency === 'USD'
-                  ? 'bg-[#1B2435] text-white font-medium'
-                  : 'text-slate-400 hover:text-slate-200'
-              }`}
-            >
-              USD $
-            </button>
-          </div>
-          <button
-            onClick={handleExportCostCsv}
-            className="h-8 px-3 inline-flex items-center gap-1.5 text-xs font-medium text-slate-200 bg-[#151C2C] hover:bg-[#1B2435] border border-[#263247] rounded-md"
-          >
-            <Download className="w-3.5 h-3.5 text-[#38BDF8]" />
-            Export CSV
-          </button>
-        </div>
-      </div>
+    <div className="space-y-5">
+      <PageHeader
+        title="Cost Analytics & Token Economics"
+        description="Track estimated spend by provider, model, and request using configurable per-1M token pricing."
+        actions={
+          <>
+            <SegmentedControl
+              layoutId="analytics-currency"
+              size="xs"
+              value={settings.currency}
+              onChange={setCurrency}
+              options={[
+                { value: 'INR', label: <span className="font-mono">INR ₹</span> },
+                { value: 'USD', label: <span className="font-mono">USD $</span> },
+              ]}
+            />
+            <Button variant="secondary" size="sm" onClick={handleExportCostCsv}>
+              <Download className="w-3.5 h-3.5 text-[#38BDF8]" />
+              Export CSV
+            </Button>
+          </>
+        }
+      />
 
       {/* Illustrative Pricing Disclosure */}
-      <div className="bg-[#151C2C] border border-[#263247] rounded-lg px-4 py-3 flex items-start gap-2.5 text-xs text-slate-300">
-        <Info className="w-4 h-4 text-[#FACC15] shrink-0 mt-0.5" />
-        <p>
-          <span className="font-semibold text-white">Illustrative Cost Estimates:</span> Default
-          per-1M token rates are illustrative estimates (1 USD = ₹{usdRate}). Edit any model rate
-          below to match your live vendor contract and recalculate all figures instantly.
-        </p>
-      </div>
+      <NoticeBanner tone="warning" title="Illustrative Cost Estimates">
+        Default per-1M token rates are illustrative estimates (1 USD = ₹{usdRate}). Edit any model
+        rate below to match your live vendor contract and recalculate all figures instantly.
+      </NoticeBanner>
 
-      {/* 4 Cost Summary Cards */}
-      <section className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
-        <div className="bg-[#151C2C] border border-[#263247] rounded-lg p-4 space-y-1">
-          <div className="text-xs text-slate-400">Total Estimated Cost</div>
-          <div className="text-2xl font-bold font-mono tabular-nums text-[#FACC15]">
+      {/* Unified 4-Cell Hairline Cost Summary Strip */}
+      <section className="border border-white/[0.08] rounded-[10px] overflow-hidden bg-white/[0.06] grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-px">
+        <div className="bg-[#11131B] px-5 py-4 space-y-1">
+          <div className="text-xs text-[#9BA3B5]">Total Estimated Cost</div>
+          <div className="text-[22px] font-semibold font-mono tabular-nums text-[#EAB308]">
             {formatCurrency(
               overview.kpis.estimatedCostUsd,
               overview.kpis.estimatedCostInr,
               settings.currency
             )}
           </div>
-          <div className="text-[11px] text-slate-500">Illustrative window estimate</div>
+          <div className="text-[11px] text-[#687185]">Illustrative window estimate</div>
         </div>
-        <div className="bg-[#151C2C] border border-[#263247] rounded-lg p-4 space-y-1">
-          <div className="text-xs text-slate-400">Avg Cost per Request</div>
-          <div className="text-2xl font-bold font-mono tabular-nums text-white">
+        <div className="bg-[#11131B] px-5 py-4 space-y-1">
+          <div className="text-xs text-[#9BA3B5]">Avg Cost per Request</div>
+          <div className="text-[22px] font-semibold font-mono tabular-nums text-[#F3F4F8]">
             {formatCurrency(costPerRequestUsd, costPerRequestInr, settings.currency)}
           </div>
-          <div className="text-[11px] text-slate-500">
+          <div className="text-[11px] text-[#687185] font-mono tabular-nums">
             Across {formatNumber(overview.kpis.totalRequests)} requests
           </div>
         </div>
-        <div className="bg-[#151C2C] border border-[#263247] rounded-lg p-4 space-y-1">
-          <div className="text-xs text-slate-400">Cost per 1,000 Tokens</div>
-          <div className="text-2xl font-bold font-mono tabular-nums text-[#38BDF8]">
+        <div className="bg-[#11131B] px-5 py-4 space-y-1">
+          <div className="text-xs text-[#9BA3B5]">Cost per 1,000 Tokens</div>
+          <div className="text-[22px] font-semibold font-mono tabular-nums text-[#38BDF8]">
             {formatCurrency(costPer1kTokUsd, costPer1kTokInr, settings.currency)}
           </div>
-          <div className="text-[11px] text-slate-500">Blended input + output rate</div>
+          <div className="text-[11px] text-[#687185]">Blended input + output rate</div>
         </div>
-        <div className="bg-[#151C2C] border border-[#263247] rounded-lg p-4 space-y-1">
-          <div className="text-xs text-slate-400">Local Ollama Savings</div>
-          <div className="text-2xl font-bold font-mono tabular-nums text-[#22C55E]">
+        <div className="bg-[#11131B] px-5 py-4 space-y-1">
+          <div className="text-xs text-[#9BA3B5]">Local Ollama API Cost</div>
+          <div className="text-[22px] font-semibold font-mono tabular-nums text-[#22C55E]">
             {formatCurrency(0, 0, settings.currency)}
           </div>
-          <div className="text-[11px] text-slate-500">Self-hosted API fee = 0</div>
+          <div className="text-[11px] text-[#687185]">Self-hosted API fee = 0</div>
         </div>
       </section>
 
       {/* Cost Charts */}
       <section className="grid grid-cols-1 lg:grid-cols-2 gap-4">
-        <div className="bg-[#151C2C] border border-[#263247] rounded-lg p-5 space-y-3">
-          <div>
-            <h3 className="text-sm font-semibold text-white">
-              Cost Trend Over Time ({settings.currency})
-            </h3>
-            <p className="text-xs text-slate-400">Provider-stacked spend trajectory</p>
-          </div>
-          <div className="h-64">
+        <Panel>
+          <PanelHeader
+            title={`Cost Trend Over Time (${settings.currency})`}
+            description="Provider-stacked spend trajectory"
+          />
+          <div className="p-4 sm:p-5 h-[272px]">
             <ResponsiveContainer width="100%" height="100%">
-              <AreaChart data={trendData} margin={{ top: 5, right: 12, left: -12, bottom: 0 }}>
-                <CartesianGrid strokeDasharray="3 3" stroke="#263247" vertical={false} />
-                <XAxis dataKey="label" stroke="#64748B" fontSize={11} tickLine={false} />
-                <YAxis stroke="#64748B" fontSize={11} tickLine={false} />
-                <Tooltip contentStyle={TOOLTIP_STYLE} />
-                <Legend wrapperStyle={{ fontSize: '12px' }} />
+              <AreaChart data={trendData} margin={{ top: 6, right: 10, left: -12, bottom: 0 }}>
+                <CartesianGrid
+                  strokeDasharray="3 3"
+                  stroke={CHART_GRID_STROKE}
+                  vertical={false}
+                />
+                <XAxis
+                  dataKey="label"
+                  stroke={CHART_AXIS_STROKE}
+                  fontSize={11}
+                  tickLine={false}
+                  axisLine={false}
+                />
+                <YAxis
+                  stroke={CHART_AXIS_STROKE}
+                  fontSize={11}
+                  tickLine={false}
+                  axisLine={false}
+                />
+                <Tooltip contentStyle={CHART_TOOLTIP_STYLE} />
+                <Legend wrapperStyle={{ fontSize: '12px', color: '#9BA3B5' }} />
                 <Area
                   type="monotone"
                   dataKey="OpenAI"
                   stackId="1"
-                  stroke="#8B5CF6"
-                  fill="#8B5CF6"
-                  fillOpacity={0.28}
+                  stroke="#7C6FF7"
+                  fill="#7C6FF7"
+                  fillOpacity={0.22}
                 />
                 <Area
                   type="monotone"
-                  dataKey="Anthropic"
+                  dataKey="Groq"
                   stackId="1"
-                  stroke="#F97316"
-                  fill="#F97316"
-                  fillOpacity={0.28}
+                  stroke="#F59E0B"
+                  fill="#F59E0B"
+                  fillOpacity={0.22}
+                />
+                <Area
+                  type="monotone"
+                  dataKey="OpenRouter"
+                  stackId="1"
+                  stroke="#38BDF8"
+                  fill="#38BDF8"
+                  fillOpacity={0.22}
                 />
               </AreaChart>
             </ResponsiveContainer>
           </div>
-        </div>
+        </Panel>
 
-        <div className="bg-[#151C2C] border border-[#263247] rounded-lg p-5 space-y-3">
-          <div>
-            <h3 className="text-sm font-semibold text-white">
-              Estimated Cost by Model ({settings.currency})
-            </h3>
-            <p className="text-xs text-slate-400">Comparison across active models</p>
-          </div>
-          <div className="h-64">
+        <Panel>
+          <PanelHeader
+            title={`Estimated Cost by Model (${settings.currency})`}
+            description="Comparison across active models"
+          />
+          <div className="p-4 sm:p-5 h-[272px]">
             <ResponsiveContainer width="100%" height="100%">
-              <BarChart data={modelCostData} margin={{ top: 5, right: 12, left: -12, bottom: 0 }}>
-                <CartesianGrid strokeDasharray="3 3" stroke="#263247" vertical={false} />
-                <XAxis dataKey="model" stroke="#64748B" fontSize={11} tickLine={false} />
-                <YAxis stroke="#64748B" fontSize={11} tickLine={false} />
-                <Tooltip contentStyle={TOOLTIP_STYLE} />
+              <BarChart data={modelCostData} margin={{ top: 6, right: 10, left: -12, bottom: 0 }}>
+                <CartesianGrid
+                  strokeDasharray="3 3"
+                  stroke={CHART_GRID_STROKE}
+                  vertical={false}
+                />
+                <XAxis
+                  dataKey="model"
+                  stroke={CHART_AXIS_STROKE}
+                  fontSize={11}
+                  tickLine={false}
+                  axisLine={false}
+                />
+                <YAxis
+                  stroke={CHART_AXIS_STROKE}
+                  fontSize={11}
+                  tickLine={false}
+                  axisLine={false}
+                />
+                <Tooltip contentStyle={CHART_TOOLTIP_STYLE} />
                 <Bar
                   dataKey="cost"
                   name={`Est. Cost (${settings.currency})`}
-                  fill="#FACC15"
+                  fill="#EAB308"
                   radius={[4, 4, 0, 0]}
                 />
               </BarChart>
             </ResponsiveContainer>
           </div>
-        </div>
+        </Panel>
       </section>
 
       {/* Editable Configurable Pricing Registry */}
-      <section className="bg-[#151C2C] border border-[#263247] rounded-lg overflow-hidden">
-        <div className="px-5 py-3.5 bg-[#111827] border-b border-[#263247] flex items-center justify-between">
-          <div>
-            <h3 className="text-sm font-semibold text-white">Configurable Model Pricing Registry</h3>
-            <p className="text-xs text-slate-400">
-              Rates are stored in USD per 1M tokens and converted to INR at ₹{usdRate}/USD
-            </p>
-          </div>
-        </div>
+      <Panel>
+        <PanelHeader
+          title="Configurable Model Pricing Registry"
+          description={`Rates are stored in USD per 1M tokens and converted to INR at ₹${usdRate}/USD`}
+        />
 
         <div className="overflow-x-auto">
           <table className="w-full text-left text-xs">
-            <thead className="bg-[#111827]/60 text-slate-400 border-b border-[#263247]">
+            <thead className="bg-[#0D0F16] text-[#9BA3B5] border-b border-white/[0.075]">
               <tr>
                 <th className="px-4 py-2.5 font-medium">Model</th>
                 <th className="px-4 py-2.5 font-medium">Provider</th>
                 <th className="px-4 py-2.5 font-medium">Input ($ / 1M tok)</th>
                 <th className="px-4 py-2.5 font-medium">Output ($ / 1M tok)</th>
-                <th className="px-4 py-2.5 font-medium">Status</th>
+                <th className="px-4 py-2.5 font-medium">Source &amp; Updated</th>
                 <th className="px-4 py-2.5 font-medium text-right">Action</th>
               </tr>
             </thead>
-            <tbody className="divide-y divide-[#263247]">
+            <tbody className="divide-y divide-white/[0.06]">
               {pricing.map((p) => {
                 const draft = drafts[p.modelId];
                 const inVal = draft ? draft.input : String(p.inputPer1MUsd);
                 const outVal = draft ? draft.output : String(p.outputPer1MUsd);
                 return (
-                  <tr key={p.modelId} className="hover:bg-[#1B2435]/40">
-                    <td className="px-4 py-2.5 font-mono text-white">{p.displayName}</td>
-                    <td className="px-4 py-2.5 text-slate-300">
+                  <tr key={p.modelId} className="hover:bg-white/[0.02] transition-colors">
+                    <td className="px-4 py-2.5 font-mono text-[#F3F4F8] whitespace-nowrap">
+                      {p.displayName}
+                    </td>
+                    <td className="px-4 py-2.5 text-[#C8CFDE] whitespace-nowrap">
                       {providerDisplayName(p.provider)}
                     </td>
                     <td className="px-4 py-2.5">
-                      <input
+                      <Input
                         type="number"
                         step="0.01"
                         min="0"
@@ -299,11 +329,11 @@ export function AnalyticsPage() {
                             [p.modelId]: { input: e.target.value, output: outVal },
                           }))
                         }
-                        className="w-24 h-7 px-2 bg-[#0B0F19] border border-[#263247] rounded font-mono text-slate-100"
+                        className="w-24 h-7 px-2 font-mono tabular-nums"
                       />
                     </td>
                     <td className="px-4 py-2.5">
-                      <input
+                      <Input
                         type="number"
                         step="0.01"
                         min="0"
@@ -314,22 +344,26 @@ export function AnalyticsPage() {
                             [p.modelId]: { input: inVal, output: e.target.value },
                           }))
                         }
-                        className="w-24 h-7 px-2 bg-[#0B0F19] border border-[#263247] rounded font-mono text-slate-100"
+                        className="w-24 h-7 px-2 font-mono tabular-nums"
                       />
                     </td>
-                    <td className="px-4 py-2.5 text-slate-400">
-                      <span className={p.verified ? 'text-[#22C55E]' : 'text-[#FACC15]'}>
+                    <td className="px-4 py-2.5">
+                      <div className={p.verified ? 'text-[#22C55E]' : 'text-[#F59E0B]'}>
                         {p.verified ? 'User Verified' : 'Illustrative Default'}
-                      </span>
+                      </div>
+                      <div className="text-[11px] text-[#687185]">
+                        {p.pricingSource} · {p.lastUpdated}
+                      </div>
                     </td>
                     <td className="px-4 py-2.5 text-right">
-                      <button
+                      <Button
+                        variant="primary"
+                        size="xs"
                         onClick={() => handleSavePrice(p.modelId, p.inputPer1MUsd, p.outputPer1MUsd)}
-                        className="h-7 px-2.5 inline-flex items-center gap-1 text-xs font-medium bg-[#8B5CF6] hover:bg-[#7C3AED] text-white rounded"
                       >
                         <Save className="w-3 h-3" />
                         Update
-                      </button>
+                      </Button>
                     </td>
                   </tr>
                 );
@@ -337,7 +371,7 @@ export function AnalyticsPage() {
             </tbody>
           </table>
         </div>
-      </section>
+      </Panel>
     </div>
   );
 }

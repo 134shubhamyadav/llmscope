@@ -8,6 +8,11 @@ datasources:
     url: http://prometheus:9090
     isDefault: true
     editable: true
+    jsonData:
+      exemplarTraceIdDestinations:
+        - name: trace_id
+          datasourceUid: llmscope-tempo
+          urlDisplayLabel: "View Trace in Tempo"
 
   - name: Loki
     type: loki

@@ -1,15 +1,14 @@
 import React, { createContext, useCallback, useContext, useEffect, useState } from 'react';
 import type {
+  AIIncidentInvestigationReport,
   AlertEvent,
   AlertRule,
-  AutomatedRcaReport,
   ComparisonRun,
   Currency,
+  DiscoveredModel,
   Environment,
-  FinOpsPolicyTier,
   LLMRequestRecord,
   LogEntry,
-  ModelAggregateStat,
   ModelPricing,
   ObservabilityHealthResponse,
   OverviewResponse,
@@ -23,6 +22,7 @@ import type {
 
 export type NavSection =
   | 'overview'
+  | 'playground'
   | 'reliability'
   | 'models'
   | 'compare'
@@ -33,7 +33,7 @@ export type NavSection =
   | 'analytics'
   | 'settings';
 
-export interface ToastNotice {
+export interface ToastItem {
   id: string;
   title: string;
   description?: string;
@@ -42,64 +42,70 @@ export interface ToastNotice {
 
 interface TelemetryContextValue {
   activeSection: NavSection;
-  setActiveSection: (section: NavSection) => void;
-  selectedTraceId: string | null;
-  setSelectedTraceId: (traceId: string | null) => void;
-  selectedRequestId: string | null;
-  setSelectedRequestId: (requestId: string | null) => void;
-  navigateToTrace: (traceId: string) => void;
-  navigateToRequest: (requestId: string) => void;
-
-  // Global filters
+  setActiveSection: (s: NavSection) => void;
   timeRange: TimeRange;
   setTimeRange: (r: TimeRange) => void;
-  environmentFilter: Environment | 'all';
-  setEnvironmentFilter: (e: Environment | 'all') => void;
+  envFilter: Environment | 'all';
+  setEnvFilter: (e: Environment | 'all') => void;
   providerFilter: ProviderId | 'all';
   setProviderFilter: (p: ProviderId | 'all') => void;
   modelFilter: string | 'all';
   setModelFilter: (m: string | 'all') => void;
-
-  // Server state
   loading: boolean;
-  error: string | null;
   overview: OverviewResponse | null;
-  health: ObservabilityHealthResponse | null;
-  settings: WorkspaceSettings;
-  pricing: ModelPricing[];
   providers: ProviderConfig[];
-  modelStats: ModelAggregateStat[];
+  pricing: ModelPricing[];
   requests: LLMRequestRecord[];
   traces: TraceRecord[];
   logs: LogEntry[];
   alertRules: AlertRule[];
   alertEvents: AlertEvent[];
   comparisonHistory: ComparisonRun[];
+  health: ObservabilityHealthResponse | null;
   reliability: ReliabilityDashboardResponse | null;
-
-  // Actions
+  settings: WorkspaceSettings;
+  selectedTraceId: string | null;
+  setSelectedTraceId: (id: string | null) => void;
+  selectedRequestId: string | null;
+  setSelectedRequestId: (id: string | null) => void;
+  navigateToTrace: (traceId: string) => void;
+  navigateToRequest: (requestId: string) => void;
   refreshAll: () => Promise<void>;
-  deployPromptCanary: (splitPct?: 50 | 100) => Promise<void>;
-  rollbackPromptCanary: () => Promise<void>;
-  updateFinOpsPolicy: (params: { hourlyBudgetCapInr?: number; autoDowngradeEnabled?: boolean }) => Promise<void>;
-  simulateRunawayAgentLoop: () => Promise<void>;
-  applyFinOpsDowngrade: (tier: FinOpsPolicyTier) => Promise<void>;
-  generateRcaReport: () => Promise<AutomatedRcaReport | null>;
+  simulateIncident: () => Promise<void>;
+  activateFailover: (targetProvider?: ProviderId) => Promise<void>;
+  resetIncident: () => Promise<void>;
   liveStreamEnabled: boolean;
   setLiveStreamEnabled: (enabled: boolean) => void;
   lastLiveEvent: LLMRequestRecord | null;
   livePulseCount: number;
-  runLiveProbe: (params: {
+  runLiveProbe: (payload: {
     prompt?: string;
     provider?: ProviderId;
     model?: string;
     scenario?: 'normal' | 'pii_leak' | 'prompt_injection' | 'timeout_spike' | 'traffic_burst';
-  }) => Promise<{ requests: LLMRequestRecord[]; responsePreview: string; scenario: string } | null>;
-  simulateIncident: () => Promise<void>;
-  activateAutoFailover: (targetModel?: 'llama-3.1' | 'gpt-4o-mini') => Promise<void>;
-  resolveIncident: () => Promise<void>;
-  resetDemoData: () => Promise<void>;
-  updateSettings: (partial: Partial<WorkspaceSettings>) => Promise<void>;
+  }) => Promise<{
+    requests: LLMRequestRecord[];
+    traces: TraceRecord[];
+    responsePreview: string;
+    scenario: string;
+  } | null>;
+  triggerPromptDrift: () => Promise<void>;
+  rollbackPromptCanary: () => Promise<void>;
+  promotePromptCanary: () => Promise<void>;
+  updateFinOpsPolicy: (patch: { hourlyBudgetCapInr?: number; autoDowngradeEnabled?: boolean }) => Promise<void>;
+  triggerRunawayAgent: () => Promise<void>;
+  resetFinOpsKillSwitch: () => Promise<void>;
+  generateAutomatedRca: () => Promise<void>;
+  investigateIncidentWithAI: (params?: {
+    preferredProvider?: ProviderId;
+    preferredModel?: string;
+    focusQuestion?: string;
+  }) => Promise<AIIncidentInvestigationReport | null>;
+  discoverProviderModels: (
+    providerId: ProviderId
+  ) => Promise<{ configured: boolean; models: DiscoveredModel[]; error?: string } | null>;
+  updateSettings: (patch: Partial<WorkspaceSettings>) => Promise<void>;
+  setCurrency: (currency: Currency) => Promise<void>;
   updatePricing: (payload: {
     modelId: string;
     inputPer1MUsd: number;
@@ -107,88 +113,63 @@ interface TelemetryContextValue {
     verified?: boolean;
     notes?: string;
   }) => Promise<void>;
-  setCurrency: (currency: Currency) => void;
-
-  // Notifications & Modals
-  toasts: ToastNotice[];
-  pushToast: (toast: Omit<ToastNotice, 'id'>) => void;
+  toasts: ToastItem[];
+  pushToast: (toast: Omit<ToastItem, 'id'>) => void;
   dismissToast: (id: string) => void;
-  docsOpen: boolean;
-  setDocsOpen: (open: boolean) => void;
+  docsModalOpen: boolean;
+  setDocsModalOpen: (open: boolean) => void;
   metricsModalOpen: boolean;
   setMetricsModalOpen: (open: boolean) => void;
 }
 
-const PREFS_STORAGE_KEY = 'llmscope_ui_preferences_v1';
-
 const DEFAULT_SETTINGS: WorkspaceSettings = {
-  workspaceName: 'LLMScope Core',
+  workspaceName: 'LLMScope Observability',
   environment: 'production',
   currency: 'INR',
   usdToInrRate: 84,
   timezone: 'Asia/Kolkata',
   demoMode: true,
   metricsIntervalSec: 15,
-  traceSamplingRate: 1.0,
+  traceSamplingRate: 1,
   logRetentionDays: 14,
   redactSensitiveLogs: true,
   logPromptsEnabled: false,
 };
 
-function readStoredPrefs(): { timeRange?: TimeRange; currency?: Currency; environmentFilter?: Environment | 'all' } {
-  try {
-    const raw = localStorage.getItem(PREFS_STORAGE_KEY);
-    if (!raw) return {};
-    return JSON.parse(raw);
-  } catch {
-    return {};
-  }
-}
-
 const TelemetryContext = createContext<TelemetryContextValue | null>(null);
 
 export function TelemetryProvider({ children }: { children: React.ReactNode }) {
-  const stored = readStoredPrefs();
-
   const [activeSection, setActiveSection] = useState<NavSection>('overview');
-  const [selectedTraceId, setSelectedTraceId] = useState<string | null>(null);
-  const [selectedRequestId, setSelectedRequestId] = useState<string | null>(null);
-
-  const [timeRange, setTimeRangeState] = useState<TimeRange>(stored.timeRange || '24h');
-  const [environmentFilter, setEnvironmentFilterState] = useState<Environment | 'all'>(
-    stored.environmentFilter || 'all'
-  );
+  const [timeRange, setTimeRange] = useState<TimeRange>('24h');
+  const [envFilter, setEnvFilter] = useState<Environment | 'all'>('all');
   const [providerFilter, setProviderFilter] = useState<ProviderId | 'all'>('all');
   const [modelFilter, setModelFilter] = useState<string | 'all'>('all');
 
   const [loading, setLoading] = useState(true);
-  const [error, setError] = useState<string | null>(null);
   const [overview, setOverview] = useState<OverviewResponse | null>(null);
-  const [health, setHealth] = useState<ObservabilityHealthResponse | null>(null);
-  const [settings, setSettings] = useState<WorkspaceSettings>({
-    ...DEFAULT_SETTINGS,
-    currency: stored.currency || 'INR',
-  });
-  const [pricing, setPricing] = useState<ModelPricing[]>([]);
   const [providers, setProviders] = useState<ProviderConfig[]>([]);
-  const [modelStats, setModelStats] = useState<ModelAggregateStat[]>([]);
+  const [pricing, setPricing] = useState<ModelPricing[]>([]);
   const [requests, setRequests] = useState<LLMRequestRecord[]>([]);
   const [traces, setTraces] = useState<TraceRecord[]>([]);
   const [logs, setLogs] = useState<LogEntry[]>([]);
   const [alertRules, setAlertRules] = useState<AlertRule[]>([]);
   const [alertEvents, setAlertEvents] = useState<AlertEvent[]>([]);
   const [comparisonHistory, setComparisonHistory] = useState<ComparisonRun[]>([]);
+  const [health, setHealth] = useState<ObservabilityHealthResponse | null>(null);
   const [reliability, setReliability] = useState<ReliabilityDashboardResponse | null>(null);
+  const [settings, setSettings] = useState<WorkspaceSettings>(DEFAULT_SETTINGS);
 
-  const [toasts, setToasts] = useState<ToastNotice[]>([]);
-  const [docsOpen, setDocsOpen] = useState(false);
+  const [selectedTraceId, setSelectedTraceId] = useState<string | null>(null);
+  const [selectedRequestId, setSelectedRequestId] = useState<string | null>(null);
+  const [toasts, setToasts] = useState<ToastItem[]>([]);
+  const [docsModalOpen, setDocsModalOpen] = useState(false);
   const [metricsModalOpen, setMetricsModalOpen] = useState(false);
   const [liveStreamEnabled, setLiveStreamEnabled] = useState(true);
   const [lastLiveEvent, setLastLiveEvent] = useState<LLMRequestRecord | null>(null);
   const [livePulseCount, setLivePulseCount] = useState(0);
 
-  const pushToast = useCallback((toast: Omit<ToastNotice, 'id'>) => {
-    const id = `t_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 5)}`;
+  const pushToast = useCallback((toast: Omit<ToastItem, 'id'>) => {
+    const id = `t_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
     setToasts((prev) => [{ ...toast, id }, ...prev].slice(0, 4));
     setTimeout(() => {
       setToasts((prev) => prev.filter((item) => item.id !== id));
@@ -196,432 +177,112 @@ export function TelemetryProvider({ children }: { children: React.ReactNode }) {
   }, []);
 
   const dismissToast = useCallback((id: string) => {
-    setToasts((prev) => prev.filter((t) => t.id !== id));
+    setToasts((prev) => prev.filter((item) => item.id !== id));
   }, []);
-
-  const persistPrefs = useCallback(
-    (next: { timeRange?: TimeRange; currency?: Currency; environmentFilter?: Environment | 'all' }) => {
-      try {
-        const current = readStoredPrefs();
-        localStorage.setItem(PREFS_STORAGE_KEY, JSON.stringify({ ...current, ...next }));
-      } catch {
-        // ignore storage quota failures
-      }
-    },
-    []
-  );
-
-  const setTimeRange = useCallback(
-    (r: TimeRange) => {
-      setTimeRangeState(r);
-      persistPrefs({ timeRange: r });
-    },
-    [persistPrefs]
-  );
-
-  const setEnvironmentFilter = useCallback(
-    (e: Environment | 'all') => {
-      setEnvironmentFilterState(e);
-      persistPrefs({ environmentFilter: e });
-    },
-    [persistPrefs]
-  );
 
   const refreshAll = useCallback(async () => {
     try {
-      setError(null);
-      const overviewParams = new URLSearchParams({
-        timeRange,
-        environment: environmentFilter,
+      const qs = new URLSearchParams({
+        range: timeRange,
+        environment: envFilter,
         provider: providerFilter,
         model: modelFilter,
-      });
+      }).toString();
 
       const [
         ovRes,
-        healthRes,
-        settingsRes,
         provRes,
         reqRes,
-        traceRes,
+        trRes,
         logRes,
-        alertRes,
+        altRes,
         cmpRes,
+        hlthRes,
+        setRes,
         relRes,
       ] = await Promise.all([
-        fetch(`/api/telemetry/overview?${overviewParams.toString()}`),
-        fetch('/api/health'),
-        fetch('/api/settings'),
+        fetch(`/api/overview?${qs}`),
         fetch('/api/providers'),
-        fetch('/api/requests'),
-        fetch('/api/traces'),
-        fetch('/api/logs'),
+        fetch('/api/requests?limit=150'),
+        fetch('/api/traces?limit=120'),
+        fetch('/api/logs?limit=180'),
         fetch('/api/alerts'),
         fetch('/api/compare/history'),
-        fetch('/api/reliability/state'),
+        fetch('/api/health'),
+        fetch('/api/settings'),
+        fetch('/api/reliability/dashboard'),
       ]);
 
-      if (!ovRes.ok) throw new Error('Unable to load telemetry overview from backend.');
-
-      const [ov, hl, st, pr, rq, tr, lg, al, cm, rl] = await Promise.all([
+      const [ov, prov, req, tr, lg, alt, cmp, hlth, st, rel] = await Promise.all([
         ovRes.json(),
-        healthRes.json(),
-        settingsRes.json(),
         provRes.json(),
         reqRes.json(),
-        traceRes.json(),
+        trRes.json(),
         logRes.json(),
-        alertRes.json(),
+        altRes.json(),
         cmpRes.json(),
+        hlthRes.json(),
+        setRes.json(),
         relRes.json(),
       ]);
 
       setOverview(ov);
-      setHealth(hl);
-      setSettings((prev) => ({
-        ...st.settings,
-        currency: readStoredPrefs().currency || st.settings.currency || prev.currency,
-      }));
-      setPricing(st.pricing || []);
-      setProviders(pr.providers || []);
-      setModelStats(pr.modelStats || []);
-      setRequests(rq.requests || []);
+      setProviders(prov.providers || []);
+      setPricing(prov.pricing || []);
+      setRequests(req.requests || []);
       setTraces(tr.traces || []);
       setLogs(lg.logs || []);
-      setAlertRules(al.rules || []);
-      setAlertEvents(al.events || []);
-      setComparisonHistory(cm.history || []);
-      setReliability(rl);
+      setAlertRules(alt.rules || []);
+      setAlertEvents(alt.events || []);
+      setComparisonHistory(cmp.history || []);
+      setHealth(hlth);
+      if (st.settings) setSettings(st.settings);
+      if (rel) setReliability(rel);
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Telemetry fetch error.');
+      console.error('Failed to refresh telemetry:', err);
     } finally {
       setLoading(false);
     }
-  }, [timeRange, environmentFilter, providerFilter, modelFilter]);
+  }, [timeRange, envFilter, providerFilter, modelFilter]);
 
   useEffect(() => {
     refreshAll();
   }, [refreshAll]);
 
-  // Real-time live telemetry stream loop (pauses cleanly when tab hidden or toggled off)
+  // Background demo traffic stream ONLY runs when Demo Mode is explicitly active
   useEffect(() => {
-    if (!liveStreamEnabled) return;
-    let cancelled = false;
-
-    const timer = setInterval(async () => {
-      if (cancelled || document.visibilityState === 'hidden') return;
+    if (!settings.demoMode || !liveStreamEnabled) return;
+    const timer = window.setInterval(async () => {
+      if (document.hidden) return;
       try {
-        const res = await fetch('/api/telemetry/live-tick', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            timeRange,
-            environment: environmentFilter,
-            provider: providerFilter,
-            model: modelFilter,
-          }),
-        });
-        if (!res.ok || cancelled) return;
+        const res = await fetch('/api/telemetry/live-tick', { method: 'POST' });
+        if (!res.ok) return;
         const data = await res.json();
-        if (data.overview) setOverview(data.overview);
-        if (data.recentRequests) setRequests(data.recentRequests);
-        if (data.recentTraces) setTraces(data.recentTraces);
-        if (data.recentLogs) setLogs(data.recentLogs);
-        if (data.event) {
-          setLastLiveEvent(data.event);
+        if (data.skipped) return;
+        if (data.request) {
+          setLastLiveEvent(data.request);
           setLivePulseCount((c) => c + 1);
+          setRequests((prev) => [data.request, ...prev].slice(0, 150));
+        }
+        if (data.trace) {
+          setTraces((prev) => [data.trace, ...prev].slice(0, 120));
+        }
+        const qs = new URLSearchParams({
+          range: timeRange,
+          environment: envFilter,
+          provider: providerFilter,
+          model: modelFilter,
+        }).toString();
+        const ovRes = await fetch(`/api/overview?${qs}`);
+        if (ovRes.ok) {
+          setOverview(await ovRes.json());
         }
       } catch {
-        // Ignore transient network hiccups during background stream
+        // Silently skip single tick on transient network hiccup
       }
-    }, 2800);
-
-    return () => {
-      cancelled = true;
-      clearInterval(timer);
-    };
-  }, [liveStreamEnabled, timeRange, environmentFilter, providerFilter, modelFilter]);
-
-  const runLiveProbe = useCallback(
-    async (params: {
-      prompt?: string;
-      provider?: ProviderId;
-      model?: string;
-      scenario?: 'normal' | 'pii_leak' | 'prompt_injection' | 'timeout_spike' | 'traffic_burst';
-    }) => {
-      try {
-        const res = await fetch('/api/telemetry/probe', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify(params),
-        });
-        if (!res.ok) {
-          pushToast({ title: 'Live probe failed', tone: 'error' });
-          return null;
-        }
-        const data = await res.json();
-        if (data.requests && data.requests.length > 0) {
-          setLastLiveEvent(data.requests[0]);
-          setLivePulseCount((c) => c + 1);
-        }
-        await refreshAll();
-
-        if (params.scenario === 'pii_leak') {
-          pushToast({
-            title: 'Guardrail Caught PII / Secret Pattern',
-            description: 'Secret token redacted before Loki log storage and flagged in OTel trace span.',
-            tone: 'warning',
-          });
-        } else if (params.scenario === 'prompt_injection') {
-          pushToast({
-            title: 'Prompt Injection Flagged',
-            description: 'Guardrail span detected override pattern and emitted Prometheus counter increment.',
-            tone: 'warning',
-          });
-        } else if (params.scenario === 'timeout_spike') {
-          pushToast({
-            title: '504 Upstream Timeout Recorded',
-            description: 'Inspect the red failed span in Distributed Traces to diagnose the bottleneck.',
-            tone: 'error',
-          });
-        } else if (params.scenario === 'traffic_burst') {
-          pushToast({
-            title: 'Traffic Burst Dispatched (8 Requests)',
-            description: 'Multi-model requests recorded across Prometheus, OTel spans, and Loki logs.',
-            tone: 'info',
-          });
-        }
-        return data;
-      } catch {
-        pushToast({ title: 'Unable to execute live probe', tone: 'error' });
-        return null;
-      }
-    },
-    [refreshAll, pushToast]
-  );
-
-  const deployPromptCanary = useCallback(
-    async (splitPct: 50 | 100 = 50) => {
-      const res = await fetch('/api/reliability/canary/deploy', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ splitPct }),
-      });
-      if (!res.ok) return;
-      await refreshAll();
-      pushToast({
-        title: `Silent Drift Caught on v1.3-canary (${splitPct}%)`,
-        description: 'HTTP 200 stayed green (99.4%) while JSON validity dropped and CPVR spiked 3.4×.',
-        tone: 'warning',
-      });
-    },
-    [refreshAll, pushToast]
-  );
-
-  const rollbackPromptCanary = useCallback(async () => {
-    const res = await fetch('/api/reliability/canary/rollback', { method: 'POST' });
-    if (!res.ok) return;
-    await refreshAll();
-    pushToast({
-      title: 'Rolled Back to v1.2-stable',
-      description: 'JSON schema validity restored to 98.4% and silent drift alert resolved.',
-      tone: 'success',
-    });
-  }, [refreshAll, pushToast]);
-
-  const updateFinOpsPolicy = useCallback(
-    async (params: { hourlyBudgetCapInr?: number; autoDowngradeEnabled?: boolean }) => {
-      const res = await fetch('/api/reliability/finops/policy', {
-        method: 'PUT',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(params),
-      });
-      if (!res.ok) return;
-      await refreshAll();
-      pushToast({ title: 'FinOps budget policy updated', tone: 'info' });
-    },
-    [refreshAll, pushToast]
-  );
-
-  const simulateRunawayAgentLoop = useCallback(async () => {
-    const res = await fetch('/api/reliability/finops/runaway', { method: 'POST' });
-    if (!res.ok) return;
-    const data = await res.json();
-    await refreshAll();
-    const auto = data.finops?.activeTier === 'tier2_local_zero_killswitch';
-    pushToast({
-      title: auto
-        ? 'Runaway Agent Caught → ₹0 Kill-Switch Engaged'
-        : 'Runaway Agent Loop Breached INR Cap',
-      description: auto
-        ? `Rerouted runaway loop to Local Llama 3.1 (₹0); prevented ₹${data.finops?.preventedSpendInr?.toFixed(2) || '0'} spend.`
-        : 'Auto-downgrade is disabled — engage Tier-2 Kill-Switch to stop token burn.',
-      tone: auto ? 'success' : 'error',
-    });
-  }, [refreshAll, pushToast]);
-
-  const applyFinOpsDowngrade = useCallback(
-    async (tier: FinOpsPolicyTier) => {
-      const res = await fetch('/api/reliability/finops/downgrade', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ tier }),
-      });
-      if (!res.ok) return;
-      await refreshAll();
-      pushToast({
-        title:
-          tier === 'nominal'
-            ? 'FinOps Policy Restored to Nominal'
-            : tier === 'tier1_downgraded_mini'
-              ? 'Stepped Down to Tier-1 (gpt-4o-mini)'
-              : 'Tier-2 Kill-Switch Engaged (Local ₹0)',
-        tone: 'success',
-      });
-    },
-    [refreshAll, pushToast]
-  );
-
-  const generateRcaReport = useCallback(async () => {
-    const res = await fetch('/api/reliability/rca/generate', { method: 'POST' });
-    if (!res.ok) {
-      pushToast({ title: 'Failed to generate RCA report', tone: 'error' });
-      return null;
-    }
-    const data = await res.json();
-    await refreshAll();
-    pushToast({
-      title: 'Deterministic RCA Postmortem Ready',
-      description: 'Correlated live OTel spans, Loki logs, and Grafana PromQL queries (₹0).',
-      tone: 'info',
-    });
-    return data.report as AutomatedRcaReport;
-  }, [refreshAll, pushToast]);
-
-  const simulateIncident = useCallback(async () => {
-    const res = await fetch('/api/demo/incident', { method: 'POST' });
-    if (!res.ok) {
-      pushToast({ title: 'Incident simulation failed', tone: 'error' });
-      return;
-    }
-    const data = await res.json();
-    await refreshAll();
-    pushToast({
-      title: 'Simulated Incident Active',
-      description: `${data.firedAlerts?.length || 1} alert rules firing — inspect failed spans in Traces or error entries in Logs.`,
-      tone: 'error',
-    });
-  }, [refreshAll, pushToast]);
-
-  const resolveIncident = useCallback(async () => {
-    const res = await fetch('/api/demo/resolve', { method: 'POST' });
-    if (!res.ok) return;
-    await refreshAll();
-    pushToast({
-      title: 'Incident Resolved',
-      description: 'Simulated telemetry returned to nominal baseline and firing alerts marked resolved.',
-      tone: 'success',
-    });
-  }, [refreshAll, pushToast]);
-
-  const activateAutoFailover = useCallback(
-    async (targetModel: 'llama-3.1' | 'gpt-4o-mini' = 'llama-3.1') => {
-      const res = await fetch('/api/demo/failover', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ targetModel }),
-      });
-      if (!res.ok) {
-        pushToast({ title: 'Failover activation failed', tone: 'error' });
-        return;
-      }
-      const data = await res.json();
-      await refreshAll();
-      pushToast({
-        title: `Circuit Breaker OPEN → ${targetModel}`,
-        description: `Rerouted traffic away from Anthropic; est. ₹${data.failoverState?.estimatedSavingsInr?.toFixed(2) || '0.00'} saved and error rate recovered.`,
-        tone: 'success',
-      });
-    },
-    [refreshAll, pushToast]
-  );
-
-  const resetDemoData = useCallback(async () => {
-    const res = await fetch('/api/demo/reset', { method: 'POST' });
-    if (!res.ok) return;
-    setProviderFilter('all');
-    setModelFilter('all');
-    setEnvironmentFilter('all');
-    setTimeRange('24h');
-    await refreshAll();
-    pushToast({
-      title: 'Demo Dataset Restored',
-      description: 'Deterministic baseline metrics, traces, logs, and alerts have been reset.',
-      tone: 'info',
-    });
-  }, [refreshAll, pushToast, setEnvironmentFilter, setTimeRange]);
-
-  const updateSettings = useCallback(
-    async (partial: Partial<WorkspaceSettings>) => {
-      const res = await fetch('/api/settings', {
-        method: 'PUT',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(partial),
-      });
-      if (!res.ok) {
-        pushToast({ title: 'Failed to save settings', tone: 'error' });
-        return;
-      }
-      const data = await res.json();
-      setSettings(data.settings);
-      if (partial.currency) {
-        persistPrefs({ currency: partial.currency });
-      }
-      await refreshAll();
-      pushToast({ title: 'Workspace settings saved', tone: 'success' });
-    },
-    [persistPrefs, refreshAll, pushToast]
-  );
-
-  const setCurrency = useCallback(
-    (currency: Currency) => {
-      setSettings((prev) => ({ ...prev, currency }));
-      persistPrefs({ currency });
-      fetch('/api/settings', {
-        method: 'PUT',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ currency }),
-      }).catch(() => {});
-    },
-    [persistPrefs]
-  );
-
-  const updatePricing = useCallback(
-    async (payload: {
-      modelId: string;
-      inputPer1MUsd: number;
-      outputPer1MUsd: number;
-      verified?: boolean;
-      notes?: string;
-    }) => {
-      const res = await fetch('/api/pricing', {
-        method: 'PUT',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(payload),
-      });
-      if (!res.ok) {
-        pushToast({ title: 'Failed to update pricing', tone: 'error' });
-        return;
-      }
-      await refreshAll();
-      pushToast({
-        title: 'Pricing Registry Updated',
-        description: `Recalculated estimated costs for ${payload.modelId}.`,
-        tone: 'success',
-      });
-    },
-    [refreshAll, pushToast]
-  );
+    }, 3200);
+    return () => window.clearInterval(timer);
+  }, [settings.demoMode, liveStreamEnabled, timeRange, envFilter, providerFilter, modelFilter]);
 
   const navigateToTrace = useCallback((traceId: string) => {
     setSelectedTraceId(traceId);
@@ -633,64 +294,327 @@ export function TelemetryProvider({ children }: { children: React.ReactNode }) {
     setActiveSection('requests');
   }, []);
 
+  const simulateIncident = useCallback(async () => {
+    const res = await fetch('/api/incidents/simulate', { method: 'POST' });
+    const data = await res.json();
+    await refreshAll();
+    pushToast({
+      title: 'Simulated Incident Triggered',
+      description: `${data.injectedCount} OpenRouter 504 timeout requests injected; ${data.newlyTriggeredAlerts?.length || 0} alert(s) firing.`,
+      tone: 'error',
+    });
+  }, [refreshAll, pushToast]);
+
+  const activateFailover = useCallback(
+    async (targetProvider: ProviderId = 'ollama') => {
+      const res = await fetch('/api/incidents/failover', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ targetProvider }),
+      });
+      const data = await res.json();
+      await refreshAll();
+      pushToast({
+        title: `Failover Active → ${targetProvider.toUpperCase()}`,
+        description: `Circuit breaker bypassed OpenRouter (${data.reroutedCount || 0} requests rerouted).`,
+        tone: 'success',
+      });
+    },
+    [refreshAll, pushToast]
+  );
+
+  const resetIncident = useCallback(async () => {
+    await fetch('/api/incidents/reset', { method: 'POST' });
+    await refreshAll();
+    pushToast({
+      title: 'Incident Cleared',
+      description: 'Simulated incident traffic cleared and firing alerts resolved.',
+      tone: 'success',
+    });
+  }, [refreshAll, pushToast]);
+
+  const runLiveProbe = useCallback(
+    async (payload: {
+      prompt?: string;
+      provider?: ProviderId;
+      model?: string;
+      scenario?: 'normal' | 'pii_leak' | 'prompt_injection' | 'timeout_spike' | 'traffic_burst';
+    }) => {
+      const res = await fetch('/api/telemetry/probe', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload),
+      });
+      if (!res.ok) {
+        const err = await res.json().catch(() => ({ error: 'Probe failed' }));
+        pushToast({ title: 'Probe failed', description: err.error, tone: 'error' });
+        return null;
+      }
+      const data = await res.json();
+      if (data.requests?.length > 0) {
+        setLastLiveEvent(data.requests[0]);
+        setLivePulseCount((c) => c + 1);
+      }
+      await refreshAll();
+      pushToast({
+        title:
+          payload.scenario === 'pii_leak'
+            ? 'PII Redaction Probe Captured'
+            : payload.scenario === 'prompt_injection'
+              ? 'Guardrail Policy Flagged'
+              : payload.scenario === 'timeout_spike'
+                ? '504 Timeout Probe Captured'
+                : payload.scenario === 'traffic_burst'
+                  ? 'Burst Dispatched'
+                  : 'Trace Captured',
+        description: `${data.requests?.length || 1} request(s) recorded across Prometheus, 8-span OTel, and Loki.`,
+        tone:
+          payload.scenario === 'timeout_spike'
+            ? 'error'
+            : payload.scenario === 'pii_leak' || payload.scenario === 'prompt_injection'
+              ? 'warning'
+              : 'success',
+      });
+      return data;
+    },
+    [refreshAll, pushToast]
+  );
+
+  const triggerPromptDrift = useCallback(async () => {
+    await fetch('/api/reliability/canary/drift', { method: 'POST' });
+    await refreshAll();
+    pushToast({
+      title: 'Silent Prompt Drift Simulated',
+      description: 'HTTP 200 stayed 99.4%, but JSON schema validity dropped to 61.2% on v1.3-canary.',
+      tone: 'warning',
+    });
+  }, [refreshAll, pushToast]);
+
+  const rollbackPromptCanary = useCallback(async () => {
+    await fetch('/api/reliability/canary/rollback', { method: 'POST' });
+    await refreshAll();
+    pushToast({
+      title: 'Rolled Back to v1.2-stable',
+      description: '100% traffic restored to v1.2-stable (98.7% schema validity).',
+      tone: 'success',
+    });
+  }, [refreshAll, pushToast]);
+
+  const promotePromptCanary = useCallback(async () => {
+    await fetch('/api/reliability/canary/promote', { method: 'POST' });
+    await refreshAll();
+    pushToast({
+      title: 'Promoted v1.3-canary',
+      description: 'v1.3-canary promoted to 100% production traffic.',
+      tone: 'success',
+    });
+  }, [refreshAll, pushToast]);
+
+  const updateFinOpsPolicy = useCallback(
+    async (patch: { hourlyBudgetCapInr?: number; autoDowngradeEnabled?: boolean }) => {
+      await fetch('/api/reliability/finops/policy', {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(patch),
+      });
+      await refreshAll();
+      pushToast({ title: 'FinOps policy updated', tone: 'info' });
+    },
+    [refreshAll, pushToast]
+  );
+
+  const triggerRunawayAgent = useCallback(async () => {
+    await fetch('/api/reliability/finops/runaway', { method: 'POST' });
+    await refreshAll();
+    pushToast({
+      title: 'Runaway Agent Loop Detected',
+      description: '47 duplicate recursive prompts exceeded hourly budget cap; Tier-2 kill-switch evaluated.',
+      tone: 'error',
+    });
+  }, [refreshAll, pushToast]);
+
+  const resetFinOpsKillSwitch = useCallback(async () => {
+    await fetch('/api/reliability/finops/reset', { method: 'POST' });
+    await refreshAll();
+    pushToast({ title: 'FinOps Routing Restored', tone: 'success' });
+  }, [refreshAll, pushToast]);
+
+  const generateAutomatedRca = useCallback(async () => {
+    await fetch('/api/reliability/rca/generate', { method: 'POST' });
+    await refreshAll();
+    pushToast({
+      title: 'Deterministic RCA Report Generated',
+      description: 'Correlated OpenTelemetry spans, Prometheus PromQL, and Loki logs.',
+      tone: 'success',
+    });
+  }, [refreshAll, pushToast]);
+
+  const investigateIncidentWithAI = useCallback(
+    async (params?: {
+      preferredProvider?: ProviderId;
+      preferredModel?: string;
+      focusQuestion?: string;
+    }) => {
+      const res = await fetch('/api/incidents/investigate', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(params || {}),
+      });
+      if (!res.ok) {
+        const err = await res.json().catch(() => ({ error: 'Investigation failed' }));
+        pushToast({ title: 'Investigation Failed', description: err.error, tone: 'error' });
+        return null;
+      }
+      const data = await res.json();
+      await refreshAll();
+      pushToast({
+        title:
+          data.report?.mode === 'ai_live'
+            ? `AI Investigation Complete (${data.report.providerUsed})`
+            : 'Deterministic Investigation Complete',
+        description:
+          data.report?.mode === 'ai_live'
+            ? 'Synthesized from sanitized telemetry evidence.'
+            : 'No live LLM key configured — used deterministic telemetry correlator.',
+        tone: 'info',
+      });
+      return data.report || null;
+    },
+    [refreshAll, pushToast]
+  );
+
+  const discoverProviderModels = useCallback(
+    async (providerId: ProviderId) => {
+      const res = await fetch(`/api/providers/${providerId}/discover`);
+      if (!res.ok) {
+        pushToast({ title: 'Model discovery failed', tone: 'error' });
+        return null;
+      }
+      const data = await res.json();
+      await refreshAll();
+      if (data.error) {
+        pushToast({
+          title: `${providerId.toUpperCase()} Discovery`,
+          description: data.error,
+          tone: 'warning',
+        });
+      } else {
+        pushToast({
+          title: `Discovered ${data.models?.length || 0} live models`,
+          description: `Merged top models from ${providerId.toUpperCase()} API.`,
+          tone: 'success',
+        });
+      }
+      return data;
+    },
+    [refreshAll, pushToast]
+  );
+
+  const updateSettings = useCallback(
+    async (patch: Partial<WorkspaceSettings>) => {
+      const res = await fetch('/api/settings', {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(patch),
+      });
+      const data = await res.json();
+      if (data.settings) setSettings(data.settings);
+      await refreshAll();
+      pushToast({ title: 'Settings Saved', tone: 'success' });
+    },
+    [refreshAll, pushToast]
+  );
+
+  const setCurrency = useCallback(
+    async (currency: Currency) => {
+      await updateSettings({ currency });
+    },
+    [updateSettings]
+  );
+
+  const updatePricing = useCallback(
+    async (payload: {
+      modelId: string;
+      inputPer1MUsd: number;
+      outputPer1MUsd: number;
+      verified?: boolean;
+      notes?: string;
+    }) => {
+      const res = await fetch('/api/pricing', {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload),
+      });
+      const data = await res.json();
+      if (data.pricing) setPricing(data.pricing);
+      await refreshAll();
+      pushToast({
+        title: 'Model Pricing Updated',
+        description: `Recalculated estimates for ${payload.modelId}.`,
+        tone: 'success',
+      });
+    },
+    [refreshAll, pushToast]
+  );
+
   return (
     <TelemetryContext.Provider
       value={{
         activeSection,
         setActiveSection,
-        selectedTraceId,
-        setSelectedTraceId,
-        selectedRequestId,
-        setSelectedRequestId,
-        navigateToTrace,
-        navigateToRequest,
         timeRange,
         setTimeRange,
-        environmentFilter,
-        setEnvironmentFilter,
+        envFilter,
+        setEnvFilter,
         providerFilter,
         setProviderFilter,
         modelFilter,
         setModelFilter,
         loading,
-        error,
         overview,
-        health,
-        settings,
-        pricing,
         providers,
-        modelStats,
+        pricing,
         requests,
         traces,
         logs,
         alertRules,
         alertEvents,
         comparisonHistory,
+        health,
         reliability,
+        settings,
+        selectedTraceId,
+        setSelectedTraceId,
+        selectedRequestId,
+        setSelectedRequestId,
+        navigateToTrace,
+        navigateToRequest,
         refreshAll,
-        deployPromptCanary,
-        rollbackPromptCanary,
-        updateFinOpsPolicy,
-        simulateRunawayAgentLoop,
-        applyFinOpsDowngrade,
-        generateRcaReport,
+        simulateIncident,
+        activateFailover,
+        resetIncident,
         liveStreamEnabled,
         setLiveStreamEnabled,
         lastLiveEvent,
         livePulseCount,
         runLiveProbe,
-        simulateIncident,
-        activateAutoFailover,
-        resolveIncident,
-        resetDemoData,
+        triggerPromptDrift,
+        rollbackPromptCanary,
+        promotePromptCanary,
+        updateFinOpsPolicy,
+        triggerRunawayAgent,
+        resetFinOpsKillSwitch,
+        generateAutomatedRca,
+        investigateIncidentWithAI,
+        discoverProviderModels,
         updateSettings,
-        updatePricing,
         setCurrency,
+        updatePricing,
         toasts,
         pushToast,
         dismissToast,
-        docsOpen,
-        setDocsOpen,
+        docsModalOpen,
+        setDocsModalOpen,
         metricsModalOpen,
         setMetricsModalOpen,
       }}
@@ -700,8 +624,10 @@ export function TelemetryProvider({ children }: { children: React.ReactNode }) {
   );
 }
 
-export function useTelemetry(): TelemetryContextValue {
+export function useTelemetry() {
   const ctx = useContext(TelemetryContext);
-  if (!ctx) throw new Error('useTelemetry must be used within TelemetryProvider');
+  if (!ctx) {
+    throw new Error('useTelemetry must be used inside TelemetryProvider');
+  }
   return ctx;
 }

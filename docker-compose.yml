@@ -11,7 +11,8 @@ services:
       - NODE_ENV=production
       - DEMO_MODE=${DEMO_MODE:-true}
       - OPENAI_API_KEY=${OPENAI_API_KEY:-}
-      - ANTHROPIC_API_KEY=${ANTHROPIC_API_KEY:-}
+      - GROQ_API_KEY=${GROQ_API_KEY:-}
+      - OPENROUTER_API_KEY=${OPENROUTER_API_KEY:-}
       - OLLAMA_BASE_URL=${OLLAMA_BASE_URL:-http://host.docker.internal:11434}
       - OTEL_SERVICE_NAME=llmscope-backend
       - OTEL_EXPORTER_OTLP_ENDPOINT=http://otel-collector:4318
@@ -19,6 +20,11 @@ services:
       - TEMPO_URL=http://tempo:3200
       - PROMETHEUS_URL=http://prometheus:9090
       - GRAFANA_URL=http://localhost:3001
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://127.0.0.1:3000/api/health || exit 1"]
+      interval: 15s
+      timeout: 5s
+      retries: 3
     depends_on:
       - otel-collector
       - loki
@@ -48,6 +54,7 @@ services:
       - "--config.file=/etc/prometheus/prometheus.yml"
       - "--storage.tsdb.path=/prometheus"
       - "--web.enable-lifecycle"
+      - "--enable-feature=exemplar-storage"
     volumes:
       - ./observability/prometheus.yml:/etc/prometheus/prometheus.yml:ro
       - ./observability/prometheus-alerts.yml:/etc/prometheus/prometheus-alerts.yml:ro
@@ -86,11 +93,11 @@ services:
   grafana:
     image: grafana/grafana:11.3.1
     container_name: llmscope-grafana
+    # Local development credentials via .env — override GF_ADMIN_PASSWORD before any non-local deployment
     environment:
-      - GF_SECURITY_ADMIN_USER=admin
-      - GF_SECURITY_ADMIN_PASSWORD=admin
-      - GF_AUTH_ANONYMOUS_ENABLED=true
-      - GF_AUTH_ANONYMOUS_ORG_ROLE=Viewer
+      - GF_SECURITY_ADMIN_USER=${GF_ADMIN_USER:-admin}
+      - GF_SECURITY_ADMIN_PASSWORD=${GF_ADMIN_PASSWORD:-changeme_local_only}
+      - GF_AUTH_ANONYMOUS_ENABLED=${GF_AUTH_ANONYMOUS_ENABLED:-false}
       - GF_FEATURE_TOGGLES_ENABLE=traceqlEditor
     volumes:
       - ./observability/grafana/provisioning:/etc/grafana/provisioning:ro

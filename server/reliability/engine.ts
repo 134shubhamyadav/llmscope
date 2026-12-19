@@ -1,383 +1,580 @@
+import crypto from 'node:crypto';
 import type {
+  AlertEvent,
   AutomatedRcaReport,
   FinOpsKillSwitchState,
   LLMRequestRecord,
   LogEntry,
-  OverviewResponse,
   PromptCanaryState,
   TraceRecord,
-} from '../../src/types/telemetry.ts';
-import { recordCanaryMetrics, recordFinopsMetrics } from '../observability/metrics.ts';
+} from '../../src/types/telemetry.js';
+import { setBudgetUtilizationMetric } from '../observability/metrics.js';
 
-export function createInitialCanaryState(): PromptCanaryState {
-  const now = Date.now();
-  const history = Array.from({ length: 8 }).map((_, idx) => {
-    const t = new Date(now - (7 - idx) * 6 * 60_000);
+function round2(n: number): number {
+  return Math.round(n * 100) / 100;
+}
+
+export class ReliabilityEngine {
+  private canaryState: PromptCanaryState;
+  private finopsState: FinOpsKillSwitchState;
+  private latestRca: AutomatedRcaReport | null = null;
+
+  constructor() {
+    this.canaryState = this.buildInitialCanaryState();
+    this.finopsState = this.buildInitialFinOpsState();
+    setBudgetUtilizationMetric(
+      this.finopsState.currentHourlyBurnInr / Math.max(1, this.finopsState.hourlyBudgetCapInr)
+    );
+  }
+
+  private buildInitialCanaryState(): PromptCanaryState {
+    const now = Date.now();
+    const history: PromptCanaryState['history'] = [];
+    for (let i = 7; i >= 0; i--) {
+      const ts = new Date(now - i * 15 * 60_000);
+      history.push({
+        timestamp: ts.toISOString(),
+        label: ts.toLocaleTimeString('en-US', {
+          hour: '2-digit',
+          minute: '2-digit',
+          hour12: false,
+        }),
+        http200Pct: 99.6,
+        schemaValidPct: round2(98.4 + ((i % 3) - 1) * 0.2),
+        cpvrInr: round2(0.068 + (i % 2) * 0.002),
+        avgOutputTokens: 184 + (i % 3) * 4,
+      });
+    }
+
     return {
-      timestamp: t.toISOString(),
-      label: t.toLocaleTimeString('en-US', { hour: '2-digit', minute: '2-digit', hour12: false }),
-      http200Pct: 99.1 + ((idx % 3) * 0.1),
-      schemaValidPct: 98.2 + ((idx % 2) * 0.3),
-      cpvrInr: 0.032,
-      avgOutputTokens: 210 + (idx % 4) * 6,
+      activeProductionVersion: 'v1.2-stable',
+      canarySplitPct: 10,
+      silentDriftDetected: false,
+      driftSeverity: 'none',
+      driftReasons: [],
+      lastActionAt: null,
+      lastActionSummary: 'Nominal: v1.2-stable serving 90% traffic; v1.3-canary healthy at 10%.',
+      versions: {
+        stable: {
+          version: 'v1.2-stable',
+          label: 'v1.2-stable (Strict JSON Extractor)',
+          trafficSharePct: 90,
+          requests: 1420,
+          http200Pct: 99.6,
+          jsonSchemaValidPct: 98.7,
+          avgOutputTokens: 186,
+          refusalRatePct: 0.4,
+          costPerValidResponseInr: 0.068,
+          avgLatencyMs: 640,
+          systemPromptSummary:
+            'Return strict RFC-8259 JSON matching {intent, priority, summary}. Do not include markdown prose.',
+        },
+        canary: {
+          version: 'v1.3-canary',
+          label: 'v1.3-canary (Expanded CoT Prompt)',
+          trafficSharePct: 10,
+          requests: 158,
+          http200Pct: 99.4,
+          jsonSchemaValidPct: 97.9,
+          avgOutputTokens: 204,
+          refusalRatePct: 0.6,
+          costPerValidResponseInr: 0.074,
+          avgLatencyMs: 710,
+          systemPromptSummary:
+            'Reason carefully over customer context, verify policy rules, then emit JSON payload.',
+        },
+      },
+      history,
     };
-  });
-
-  recordCanaryMetrics({
-    stableValidity: 0.984,
-    canaryValidity: 0.984,
-    stableCpvrInr: 0.032,
-    canaryCpvrInr: 0.032,
-  });
-
-  return {
-    activeProductionVersion: 'v1.2-stable',
-    canarySplitPct: 0,
-    silentDriftDetected: false,
-    driftSeverity: 'none',
-    driftReasons: [],
-    lastActionAt: null,
-    lastActionSummary: '100% traffic serving v1.2-stable (strict JSON schema + concise output).',
-    versions: {
-      stable: {
-        version: 'v1.2-stable',
-        label: 'v1.2-stable (Baseline)',
-        trafficSharePct: 100,
-        requests: 9420,
-        http200Pct: 99.2,
-        jsonSchemaValidPct: 98.4,
-        avgOutputTokens: 215,
-        refusalRatePct: 0.6,
-        costPerValidResponseInr: 0.032,
-        avgLatencyMs: 920,
-        systemPromptSummary:
-          'Return strict RFC-8259 JSON with keys {intent, summary, confidence}. Max 180 tokens.',
-      },
-      canary: {
-        version: 'v1.3-canary',
-        label: 'v1.3-canary (Expanded CoT)',
-        trafficSharePct: 0,
-        requests: 0,
-        http200Pct: 99.4,
-        jsonSchemaValidPct: 98.0,
-        avgOutputTokens: 220,
-        refusalRatePct: 0.7,
-        costPerValidResponseInr: 0.033,
-        avgLatencyMs: 950,
-        systemPromptSummary:
-          'Explain reasoning step-by-step before outputting JSON payload. Include markdown citations.',
-      },
-    },
-    history,
-  };
-}
-
-export function createInitialFinOpsState(): FinOpsKillSwitchState {
-  recordFinopsMetrics({
-    hourlyBurnInr: 17.2,
-    budgetCapInr: 120,
-  });
-
-  return {
-    hourlyBudgetCapInr: 120,
-    currentHourlyBurnInr: 17.2,
-    projectedDailyBurnInr: 412.8,
-    budgetUtilizationPct: 14.3,
-    autoDowngradeEnabled: true,
-    runawayLoopActive: false,
-    runawayAgentName: null,
-    duplicatePromptStreak: 0,
-    activeTier: 'nominal',
-    activeRoutingLabel: 'Nominal · GPT-4o / Claude 3.5 / Local Llama',
-    preventedSpendInr: 0,
-    downgradedRequests: 0,
-    recentEvents: [],
-  };
-}
-
-export function generateDeterministicRca(params: {
-  overview: OverviewResponse;
-  requests: LLMRequestRecord[];
-  traces: TraceRecord[];
-  logs: LogEntry[];
-  canary: PromptCanaryState;
-  finops: FinOpsKillSwitchState;
-}): AutomatedRcaReport {
-  const { overview, requests, traces, logs, canary, finops } = params;
-  const nowIso = new Date().toISOString();
-  const rcaId = `rca_${Date.now().toString(36)}`;
-
-  let incidentType: AutomatedRcaReport['incidentType'] = 'nominal_health';
-  let severity: AutomatedRcaReport['severity'] = 'healthy';
-  let title = 'Baseline AI Telemetry Health Audit (No Active Incident)';
-
-  if (overview.incidentActive) {
-    incidentType = 'provider_outage';
-    severity = 'critical';
-    title = 'RCA: Anthropic Upstream 504 Timeout & Tail Latency Degradation';
-  } else if (finops.runawayLoopActive || finops.activeTier === 'tier2_local_zero_killswitch') {
-    incidentType = 'runaway_agent_burn';
-    severity = finops.activeTier === 'tier2_local_zero_killswitch' ? 'warning' : 'critical';
-    title = `RCA: Runaway Agent Token Burn (${finops.runawayAgentName || 'autonomous-agent'})`;
-  } else if (canary.silentDriftDetected) {
-    incidentType = 'silent_prompt_drift';
-    severity = 'critical';
-    title = 'RCA: Silent HTTP-200 Schema & Verbosity Drift on Prompt v1.3-canary';
   }
 
-  // Analyze spans across recent traces to find dominant bottleneck span deterministically
-  const targetTraces =
-    incidentType === 'provider_outage'
-      ? traces.filter((t) => t.status === 'ERROR').slice(0, 15)
-      : traces.slice(0, 25);
-  const analysisPool = targetTraces.length > 0 ? targetTraces : traces.slice(0, 15);
+  private buildInitialFinOpsState(): FinOpsKillSwitchState {
+    return {
+      hourlyBudgetCapInr: 120,
+      currentHourlyBurnInr: 42.6,
+      projectedDailyBurnInr: 1022.4,
+      budgetUtilizationPct: 35.5,
+      autoDowngradeEnabled: true,
+      runawayLoopActive: false,
+      runawayAgentName: null,
+      duplicatePromptStreak: 0,
+      activeTier: 'nominal',
+      activeRoutingLabel: 'Nominal: openai/gpt-4o + groq/llama-3.3-70b-versatile',
+      preventedSpendInr: 0,
+      downgradedRequests: 0,
+      recentEvents: [],
+    };
+  }
 
-  const spanTotals = new Map<string, { sum: number; count: number }>();
-  let totalTraceDur = 0;
-  let gatewayOverheadSum = 0;
+  getCanaryState(): PromptCanaryState {
+    return this.canaryState;
+  }
 
-  for (const t of analysisPool) {
-    totalTraceDur += Math.max(1, t.totalDurationMs);
-    for (const s of t.spans) {
-      if (s.name === 'User Request' || s.name === 'Final Response') continue;
-      const cur = spanTotals.get(s.name) || { sum: 0, count: 0 };
-      cur.sum += s.durationMs;
-      cur.count += 1;
-      spanTotals.set(s.name, cur);
-      if (s.name === 'Application Processing' || s.name === 'Response Processing') {
-        gatewayOverheadSum += s.durationMs;
-      }
+  getFinOpsState(): FinOpsKillSwitchState {
+    return this.finopsState;
+  }
+
+  getLatestRca(): AutomatedRcaReport | null {
+    return this.latestRca;
+  }
+
+  /**
+   * Simulates a Silent Semantic Prompt Drift regression on v1.3-canary:
+   * HTTP 200 remains 99.4% (classic APM stays green), but JSON schema validity plunges
+   * and output verbosity spikes, driving Cost-Per-Valid-Response (CPVR) up sharply.
+   */
+  triggerSilentPromptDrift(): PromptCanaryState {
+    const nowIso = new Date().toISOString();
+    const label = new Date().toLocaleTimeString('en-US', {
+      hour: '2-digit',
+      minute: '2-digit',
+      hour12: false,
+    });
+
+    this.canaryState = {
+      ...this.canaryState,
+      canarySplitPct: 25,
+      silentDriftDetected: true,
+      driftSeverity: 'critical',
+      driftReasons: [
+        'HTTP 200 remained 99.4% (traditional HTTP monitors stayed GREEN), masking semantic breakage.',
+        'JSON schema validity on v1.3-canary dropped from 97.9% to 61.2% (-36.7 pts) due to unrequested markdown prose.',
+        'Average output verbosity bloated from 204 → 582 tokens (+185%), increasing Cost per Valid Response (CPVR) by 3.6×.',
+      ],
+      lastActionAt: nowIso,
+      lastActionSummary:
+        'Silent semantic drift detected on v1.3-canary (HTTP 200 OK, schema validity 61.2%). Rollback recommended.',
+      versions: {
+        stable: {
+          ...this.canaryState.versions.stable,
+          trafficSharePct: 75,
+        },
+        canary: {
+          ...this.canaryState.versions.canary,
+          trafficSharePct: 25,
+          requests: this.canaryState.versions.canary.requests + 94,
+          http200Pct: 99.4,
+          jsonSchemaValidPct: 61.2,
+          avgOutputTokens: 582,
+          refusalRatePct: 8.9,
+          costPerValidResponseInr: 0.264,
+          avgLatencyMs: 1480,
+        },
+      },
+      history: [
+        ...this.canaryState.history.slice(-9),
+        {
+          timestamp: nowIso,
+          label,
+          http200Pct: 99.4,
+          schemaValidPct: 61.2,
+          cpvrInr: 0.264,
+          avgOutputTokens: 582,
+        },
+      ],
+    };
+    return this.canaryState;
+  }
+
+  rollbackCanaryToStable(): PromptCanaryState {
+    const nowIso = new Date().toISOString();
+    const label = new Date().toLocaleTimeString('en-US', {
+      hour: '2-digit',
+      minute: '2-digit',
+      hour12: false,
+    });
+    this.canaryState = {
+      ...this.canaryState,
+      activeProductionVersion: 'v1.2-stable',
+      canarySplitPct: 0,
+      silentDriftDetected: false,
+      driftSeverity: 'none',
+      driftReasons: [],
+      lastActionAt: nowIso,
+      lastActionSummary:
+        'Rolled back 100% traffic to v1.2-stable. Schema validity restored to 98.7% and CPVR back to ₹0.068.',
+      versions: {
+        stable: {
+          ...this.canaryState.versions.stable,
+          trafficSharePct: 100,
+          requests: this.canaryState.versions.stable.requests + 40,
+        },
+        canary: {
+          ...this.canaryState.versions.canary,
+          trafficSharePct: 0,
+        },
+      },
+      history: [
+        ...this.canaryState.history.slice(-9),
+        {
+          timestamp: nowIso,
+          label,
+          http200Pct: 99.6,
+          schemaValidPct: 98.7,
+          cpvrInr: 0.068,
+          avgOutputTokens: 186,
+        },
+      ],
+    };
+    return this.canaryState;
+  }
+
+  promoteCanary(): PromptCanaryState {
+    const nowIso = new Date().toISOString();
+    this.canaryState = {
+      ...this.canaryState,
+      activeProductionVersion: 'v1.3-canary',
+      canarySplitPct: 100,
+      silentDriftDetected: false,
+      driftSeverity: 'none',
+      driftReasons: [],
+      lastActionAt: nowIso,
+      lastActionSummary: 'Promoted v1.3-canary to 100% production traffic.',
+      versions: {
+        stable: { ...this.canaryState.versions.stable, trafficSharePct: 0 },
+        canary: {
+          ...this.canaryState.versions.canary,
+          trafficSharePct: 100,
+          jsonSchemaValidPct: 98.8,
+          avgOutputTokens: 196,
+          refusalRatePct: 0.4,
+          costPerValidResponseInr: 0.071,
+          avgLatencyMs: 685,
+        },
+      },
+    };
+    return this.canaryState;
+  }
+
+  updateFinOpsPolicy(patch: {
+    hourlyBudgetCapInr?: number;
+    autoDowngradeEnabled?: boolean;
+  }): FinOpsKillSwitchState {
+    if (typeof patch.hourlyBudgetCapInr === 'number' && patch.hourlyBudgetCapInr >= 10) {
+      this.finopsState.hourlyBudgetCapInr = round2(patch.hourlyBudgetCapInr);
+    }
+    if (typeof patch.autoDowngradeEnabled === 'boolean') {
+      this.finopsState.autoDowngradeEnabled = patch.autoDowngradeEnabled;
+    }
+    this.recomputeFinOpsTier();
+    return this.finopsState;
+  }
+
+  triggerRunawayAgentLoop(): FinOpsKillSwitchState {
+    const nowIso = new Date().toISOString();
+    const cap = this.finopsState.hourlyBudgetCapInr;
+    const spikeBurn = round2(Math.max(cap * 1.38, this.finopsState.currentHourlyBurnInr + 128));
+    this.finopsState.runawayLoopActive = true;
+    this.finopsState.runawayAgentName = 'support-ticket-auto-triage-agent';
+    this.finopsState.duplicatePromptStreak = 47;
+    this.finopsState.currentHourlyBurnInr = spikeBurn;
+    this.finopsState.projectedDailyBurnInr = round2(spikeBurn * 24);
+    this.recomputeFinOpsTier();
+
+    const saved = this.finopsState.autoDowngradeEnabled ? round2(spikeBurn * 0.72) : 0;
+    this.finopsState.preventedSpendInr = round2(this.finopsState.preventedSpendInr + saved);
+    this.finopsState.downgradedRequests += this.finopsState.autoDowngradeEnabled ? 47 : 0;
+
+    this.finopsState.recentEvents.unshift({
+      id: `fin_${crypto.randomBytes(4).toString('hex')}`,
+      timestamp: nowIso,
+      action: this.finopsState.autoDowngradeEnabled
+        ? 'KILL-SWITCH ENGAGED → ollama/llama3.1 (₹0/tok)'
+        : 'BUDGET BREACH ALERT (Auto-Downgrade Disabled)',
+      reason:
+        'Detected 47 duplicate recursive prompts from support-ticket-auto-triage-agent exceeding hourly budget cap.',
+      fromModel: 'gpt-4o',
+      toModel: this.finopsState.autoDowngradeEnabled ? 'ollama/llama3.1' : 'gpt-4o (unthrottled)',
+      savedInr: saved,
+    });
+    this.finopsState.recentEvents = this.finopsState.recentEvents.slice(0, 12);
+
+    return this.finopsState;
+  }
+
+  resetFinOpsKillSwitch(): FinOpsKillSwitchState {
+    const nowIso = new Date().toISOString();
+    this.finopsState.runawayLoopActive = false;
+    this.finopsState.runawayAgentName = null;
+    this.finopsState.duplicatePromptStreak = 0;
+    this.finopsState.currentHourlyBurnInr = 42.6;
+    this.finopsState.projectedDailyBurnInr = 1022.4;
+    this.recomputeFinOpsTier();
+    this.finopsState.recentEvents.unshift({
+      id: `fin_${crypto.randomBytes(4).toString('hex')}`,
+      timestamp: nowIso,
+      action: 'RESTORED NOMINAL ROUTING',
+      reason: 'Runaway agent loop quarantined; cloud routing restored under budget guard.',
+      fromModel: 'ollama/llama3.1',
+      toModel: 'gpt-4o / groq',
+      savedInr: 0,
+    });
+    this.finopsState.recentEvents = this.finopsState.recentEvents.slice(0, 12);
+    return this.finopsState;
+  }
+
+  recordRequestSpendForFinOps(costInr: number): void {
+    if (costInr > 0) {
+      this.finopsState.currentHourlyBurnInr = round2(
+        this.finopsState.currentHourlyBurnInr + costInr
+      );
+      this.finopsState.projectedDailyBurnInr = round2(this.finopsState.currentHourlyBurnInr * 24);
+      this.recomputeFinOpsTier();
     }
   }
 
-  let bottleneckName = 'LLM Provider Request';
-  let bottleneckAvg = 1040;
-  let bottleneckShare = 84.2;
+  private recomputeFinOpsTier(): void {
+    const cap = Math.max(1, this.finopsState.hourlyBudgetCapInr);
+    const ratio = this.finopsState.currentHourlyBurnInr / cap;
+    const util = round2(ratio * 100);
+    this.finopsState.budgetUtilizationPct = util;
+    setBudgetUtilizationMetric(ratio);
 
-  if (spanTotals.size > 0 && totalTraceDur > 0) {
-    let bestSum = -1;
-    for (const [name, agg] of spanTotals.entries()) {
-      if (agg.sum > bestSum) {
-        bestSum = agg.sum;
-        bottleneckName = name;
-        bottleneckAvg = Math.round(agg.sum / Math.max(1, agg.count));
-        bottleneckShare = Math.min(98.5, Math.round((agg.sum / totalTraceDur) * 1000) / 10);
-      }
+    if (!this.finopsState.autoDowngradeEnabled || util < 80) {
+      this.finopsState.activeTier = 'nominal';
+      this.finopsState.activeRoutingLabel =
+        'Nominal: openai/gpt-4o + groq/llama-3.3-70b-versatile';
+    } else if (util < 100) {
+      this.finopsState.activeTier = 'tier1_downgraded_mini';
+      this.finopsState.activeRoutingLabel =
+        'Tier-1 Auto-Downgrade (≥80%): openai/gpt-4o-mini / groq/llama-3.1-8b-instant';
+    } else {
+      this.finopsState.activeTier = 'tier2_local_zero_killswitch';
+      this.finopsState.activeRoutingLabel =
+        'Tier-2 FinOps Kill-Switch (≥100%): Local ollama/llama3.1 (₹0/tok)';
     }
   }
 
-  const gatewayOverheadPct =
-    totalTraceDur > 0
-      ? Math.min(25, Math.round((gatewayOverheadSum / totalTraceDur) * 1000) / 10)
-      : 4.8;
+  /**
+   * Deterministic Telemetry Correlator for Auto-RCA (uses zero paid LLM calls).
+   */
+  generateAutomatedRca(params: {
+    requests: LLMRequestRecord[];
+    traces: TraceRecord[];
+    logs: LogEntry[];
+    alertEvents: AlertEvent[];
+    incidentActive: boolean;
+    failoverActive: boolean;
+  }): AutomatedRcaReport {
+    const { requests, traces, logs, incidentActive, failoverActive } = params;
+    const nowIso = new Date().toISOString();
+    const recent = requests.slice(0, 50);
+    const failed = recent.filter((r) => r.status === 'error');
+    const errorRatePct =
+      recent.length > 0 ? round2((failed.length / recent.length) * 100) : 0;
 
-  const affectedProvider =
-    incidentType === 'provider_outage'
-      ? 'anthropic'
-      : incidentType === 'runaway_agent_burn'
-        ? 'openai'
-        : incidentType === 'silent_prompt_drift'
-          ? 'openai'
-          : 'multi-provider';
-  const affectedModel =
-    incidentType === 'provider_outage'
-      ? 'claude-3-5-sonnet'
-      : incidentType === 'runaway_agent_burn'
-        ? 'gpt-4o'
-        : incidentType === 'silent_prompt_drift'
-          ? 'gpt-4o (v1.3-canary)'
-          : 'all active models';
+    const sortedLat = recent.map((r) => r.latencyMs).sort((a, b) => a - b);
+    const p95LatencyMs =
+      sortedLat.length > 0
+        ? sortedLat[Math.min(sortedLat.length - 1, Math.floor(sortedLat.length * 0.95))]
+        : 0;
 
-  const latestBucket = overview.timeSeries[overview.timeSeries.length - 1];
-  const p95LatencyMs = latestBucket?.p95Ms || Math.round(overview.kpis.avgLatencySec * 1450);
+    const wastedReqs = recent.filter(
+      (r) => r.status === 'error' || r.guardrail?.status === 'flagged'
+    );
+    const wastedTokens = wastedReqs.reduce((s, r) => s + r.totalTokens, 0);
+    const wastedCostInr = round2(wastedReqs.reduce((s, r) => s + r.estimatedCostInr, 0));
 
-  const correlatedTraces = analysisPool.slice(0, 4).map((t) => ({
-    traceId: t.traceId,
-    requestId: t.requestId,
-    model: t.model,
-    status: t.status,
-    durationMs: t.totalDurationMs,
-    reason:
-      t.status === 'ERROR'
-        ? 'Upstream 504 timeout inside LLM Provider Request span'
-        : t.failoverFrom
-          ? `Circuit breaker rerouted from ${t.failoverFrom}`
-          : 'Captured nominal/canary span waterfall',
-  }));
+    const incidentType: AutomatedRcaReport['incidentType'] = incidentActive
+      ? 'provider_outage'
+      : this.finopsState.runawayLoopActive
+        ? 'runaway_agent_burn'
+        : this.canaryState.silentDriftDetected
+          ? 'silent_prompt_drift'
+          : failed.length >= 3
+            ? 'provider_outage'
+            : 'nominal_health';
 
-  const correlatedLogs = logs
-    .filter((l) =>
+    const severity: AutomatedRcaReport['severity'] =
       incidentType === 'nominal_health'
-        ? true
-        : l.level === 'ERROR' || l.level === 'WARN'
-    )
-    .slice(0, 5)
-    .map((l) => ({
-      timestamp: l.timestamp,
-      level: l.level,
-      service: l.service,
-      message: l.message,
+        ? 'healthy'
+        : incidentType === 'silent_prompt_drift'
+          ? 'warning'
+          : 'critical';
+
+    const targetTraces =
+      failed.length > 0
+        ? traces.filter((t) => t.status === 'ERROR').slice(0, 5)
+        : traces.slice(0, 5);
+
+    let llmSpanDurTotal = 0;
+    let totalTraceDur = 0;
+    for (const tr of targetTraces) {
+      totalTraceDur += Math.max(1, tr.totalDurationMs);
+      const provSpan = tr.spans.find((s) => s.name === 'LLM Provider Request');
+      llmSpanDurTotal += provSpan ? provSpan.durationMs : tr.totalDurationMs * 0.85;
+    }
+
+    const shareOfDurationPct =
+      totalTraceDur > 0 ? round2((llmSpanDurTotal / totalTraceDur) * 100) : 0;
+    const gatewayOverheadPct = totalTraceDur > 0 ? round2(Math.max(0, 100 - shareOfDurationPct)) : 0;
+    const avgSpanMs =
+      targetTraces.length > 0 ? Math.round(llmSpanDurTotal / targetTraces.length) : 0;
+
+    const affectedProvider =
+      incidentType === 'provider_outage'
+        ? targetTraces[0]?.provider || 'openrouter'
+        : incidentType === 'runaway_agent_burn'
+          ? 'openai'
+          : targetTraces[0]?.provider || 'none';
+    const affectedModel =
+      incidentType === 'provider_outage'
+        ? targetTraces[0]?.model || 'openai/gpt-4o-mini'
+        : incidentType === 'runaway_agent_burn'
+          ? 'gpt-4o'
+          : targetTraces[0]?.model || 'none';
+
+    let title = 'System Nominal — Telemetry Health Verification';
+    let executiveSummary =
+      recent.length === 0
+        ? 'No telemetry records in the active mode yet. Send inference requests via Playground to populate correlated trace and metric evidence.'
+        : `All monitored providers operating within SLO. p95 latency is ${p95LatencyMs}ms with ${errorRatePct}% error rate across the last ${recent.length} requests.`;
+    let remediationSteps = [
+      'Continue monitoring OpenTelemetry p95 latency and TTFT histograms in Grafana.',
+      'Maintain prompt canary split ≤ 10% for new system prompt revisions.',
+      'Keep FinOps auto-downgrade threshold enabled at 80% / 100% hourly budget cap.',
+    ];
+
+    if (incidentType === 'provider_outage') {
+      title = `Upstream Provider Outage — ${affectedProvider} (${affectedModel})`;
+      executiveSummary = `OpenTelemetry span waterfall analysis isolates ${shareOfDurationPct}% of total failure duration (${avgSpanMs}ms avg) inside the upstream "LLM Provider Request" span for ${affectedProvider}/${affectedModel}, while internal LLMScope gateway overhead remained ${gatewayOverheadPct}%. ${failed.length} failed requests wasted ${wastedTokens.toLocaleString()} tokens (₹${wastedCostInr}). ${
+        failoverActive
+          ? 'Circuit-breaker failover is actively protecting traffic.'
+          : 'Recommend activating circuit-breaker failover immediately.'
+      }`;
+      remediationSteps = [
+        `Engage Circuit-Breaker Failover to reroute ${affectedProvider} traffic to a healthy fallback provider.`,
+        'Inspect correlated OpenTelemetry trace IDs to confirm gateway validation and prompt prep remained under 50ms.',
+        'Verify upstream provider status and enforce bounded retry limits with exponential backoff.',
+      ];
+    } else if (incidentType === 'runaway_agent_burn') {
+      title = `Runaway Agent Token Burn — ${this.finopsState.runawayAgentName}`;
+      executiveSummary = `FinOps telemetry detected ${this.finopsState.duplicatePromptStreak} consecutive duplicate prompts driving hourly spend to ₹${this.finopsState.currentHourlyBurnInr} (${this.finopsState.budgetUtilizationPct}% of ₹${this.finopsState.hourlyBudgetCapInr} cap). ${
+        this.finopsState.autoDowngradeEnabled
+          ? `Tier-2 Kill-Switch engaged, downgrading requests to local ollama/llama3.1 (₹0/tok) and preventing ₹${this.finopsState.preventedSpendInr} in cloud spend.`
+          : 'Auto-downgrade is disabled — enable FinOps Kill-Switch immediately.'
+      }`;
+      remediationSteps = [
+        'Quarantine runaway agent workflow and add max-retry / loop-detection guards.',
+        'Keep FinOps Tier-2 local fallback enabled until duplicate prompt rate returns to zero.',
+        'Add semantic prompt-deduplication caching in front of agent loops.',
+      ];
+    } else if (incidentType === 'silent_prompt_drift') {
+      title = 'Silent Semantic Prompt Drift — v1.3-canary Output Regression';
+      executiveSummary = `Prompt Canary monitor flagged severe semantic regression on v1.3-canary while HTTP 200 remained ${this.canaryState.versions.canary.http200Pct}%. JSON schema validity dropped to ${this.canaryState.versions.canary.jsonSchemaValidPct}% and average output tokens bloated to ${this.canaryState.versions.canary.avgOutputTokens} tokens, inflating Cost-Per-Valid-Response (CPVR) to ₹${this.canaryState.versions.canary.costPerValidResponseInr}.`;
+      remediationSteps = [
+        'Execute 1-click Rollback to v1.2-stable (98.7% JSON schema validity).',
+        'Audit v1.3-canary system prompt to restore strict RFC-8259 JSON-only instructions.',
+        'Add automated CI contract tests gating schema validity ≥ 97% before canary promotion.',
+      ];
+    }
+
+    const correlatedTraces = targetTraces.map((t) => ({
+      traceId: t.traceId,
+      requestId: t.requestId,
+      model: t.model,
+      status: t.status,
+      durationMs: t.totalDurationMs,
+      reason:
+        t.status === 'ERROR'
+          ? 'Upstream LLM Provider Request span error/timeout'
+          : t.hasSlowSpan
+            ? 'Slow provider inference span (>2.0s)'
+            : 'Nominal execution',
     }));
 
-  let executiveSummary = '';
-  let remediationSteps: string[] = [];
-  let promqlQueries: Array<{ title: string; query: string }> = [];
+    const traceIdSet = new Set(correlatedTraces.map((t) => t.traceId));
+    const correlatedLogs = logs
+      .filter((l) => l.level === 'ERROR' || l.level === 'WARN' || (l.traceId && traceIdSet.has(l.traceId)))
+      .slice(0, 6)
+      .map((l) => ({
+        timestamp: l.timestamp,
+        level: l.level,
+        service: l.service,
+        message: l.message,
+      }));
 
-  if (incidentType === 'provider_outage') {
-    executiveSummary = `OpenTelemetry span analysis isolated ${bottleneckShare}% of total request latency to "${bottleneckName}" on Anthropic (claude-3-5-sonnet), while LLMScope gateway overhead remained ${gatewayOverheadPct}%. Upstream HTTP 504 timeouts drove error rate to ${overview.kpis.errorRatePct}% and wasted ${overview.aiSlis.wastedTokens.toLocaleString()} input tokens (est. ₹${overview.aiSlis.wastedCostInr.toFixed(2)}).`;
-    remediationSteps = [
-      'Engage Circuit Breaker Auto-Failover to local Ollama (llama-3.1, ₹0) or OpenAI gpt-4o-mini to eliminate 504 user impact.',
-      'Enforce strict upstream timeout budget (3.5s) with bounded jittered retries to cap wasted input tokens.',
-      'Verify upstream recovery in Grafana Tempo before closing the circuit breaker.',
-    ];
-    promqlQueries = [
+    const promqlQueries = [
       {
-        title: 'Anthropic p95 Latency Spike (seconds)',
+        title: 'Provider p95 Latency (5m)',
         query:
-          'histogram_quantile(0.95, sum by (le, model) (rate(llm_request_duration_seconds_bucket{provider="anthropic"}[5m])))',
+          'histogram_quantile(0.95, sum(rate(llm_request_duration_seconds_bucket[5m])) by (le, provider, model))',
       },
       {
-        title: 'Failed-Call Wasted Input Tokens (1h)',
-        query: 'sum by (provider, model) (increase(llm_wasted_tokens_total[1h]))',
-      },
-    ];
-  } else if (incidentType === 'silent_prompt_drift') {
-    executiveSummary = `Traditional HTTP monitoring remained green (${canary.versions.canary.http200Pct}% HTTP 200 OK), but LLMScope semantic telemetry caught severe silent degradation after rolling out v1.3-canary: JSON schema validity dropped from ${canary.versions.stable.jsonSchemaValidPct}% to ${canary.versions.canary.jsonSchemaValidPct}%, output verbosity jumped ${Math.round(((canary.versions.canary.avgOutputTokens - canary.versions.stable.avgOutputTokens) / Math.max(1, canary.versions.stable.avgOutputTokens)) * 100)}%, and Cost per Valid Response spiked from ₹${canary.versions.stable.costPerValidResponseInr.toFixed(3)} to ₹${canary.versions.canary.costPerValidResponseInr.toFixed(3)}.`;
-    remediationSteps = [
-      'Execute 1-Click Rollback from v1.3-canary back to v1.2-stable immediately.',
-      'Add a deterministic JSON schema & max_tokens gate to CI before promoting prompt changes.',
-      'Keep alerting on llm_prompt_schema_validity_ratio < 0.90 rather than HTTP status alone.',
-    ];
-    promqlQueries = [
-      {
-        title: 'Prompt JSON Schema Validity Ratio by Version',
-        query: 'llm_prompt_schema_validity_ratio',
-      },
-      {
-        title: 'Cost per Valid Response (INR) Drift',
-        query: 'llm_cost_per_valid_response_inr',
-      },
-    ];
-  } else if (incidentType === 'runaway_agent_burn') {
-    executiveSummary = `FinOps loop detector identified runaway retry behavior from "${finops.runawayAgentName || 'agent-checkout-reconciler'}" (${finops.duplicatePromptStreak} consecutive duplicate high-context prompts), pushing hourly burn rate to ₹${finops.currentHourlyBurnInr.toFixed(2)}/hr against the ₹${finops.hourlyBudgetCapInr}/hr cap (${finops.budgetUtilizationPct.toFixed(1)}%). Automated policy tier "${finops.activeRoutingLabel}" prevented an estimated ₹${finops.preventedSpendInr.toFixed(2)} in unnecessary spend.`;
-    remediationSteps = [
-      'Keep FinOps Kill-Switch engaged (downgraded to local ₹0 Llama 3.1) until agent loop bug is patched.',
-      'Add prompt-hash deduplication and max-iterations=5 guard inside the agent orchestrator.',
-      'Review llm_finops_policy_actions_total in Grafana to audit budget-triggered downgrades.',
-    ];
-    promqlQueries = [
-      {
-        title: 'Current Hourly Spend Burn vs Budget Cap (INR)',
-        query: 'llm_finops_hourly_burn_inr / clamp_min(llm_finops_budget_cap_inr, 1)',
-      },
-      {
-        title: 'Automatic FinOps Kill-Switch Actions & Savings',
-        query: 'sum by (action, to_model) (increase(llm_finops_policy_actions_total[1h]))',
-      },
-    ];
-  } else {
-    executiveSummary = `All monitored AI providers are operating within SLA. OpenTelemetry span breakdown shows "${bottleneckName}" accounts for ${bottleneckShare}% of latency (avg ${bottleneckAvg}ms), with LLMScope proxy overhead at ${gatewayOverheadPct}%. Prompt v1.2-stable schema validity is ${canary.versions.stable.jsonSchemaValidPct}% and FinOps hourly burn is ₹${finops.currentHourlyBurnInr.toFixed(2)}/hr (${finops.budgetUtilizationPct.toFixed(1)}% of budget cap).`;
-    remediationSteps = [
-      'Continue monitoring TTFT p95 and guardrail pass rate in Grafana Overview.',
-      'Test resilience proactively using Simulate Outage, Prompt Canary Drift, or Runaway Agent Loop.',
-    ];
-    promqlQueries = [
-      {
-        title: 'End-to-End Request Rate by Provider',
-        query: 'sum by (provider, status) (rate(llm_requests_total[5m]))',
-      },
-      {
-        title: 'Streaming Time-to-First-Token (TTFT) p95',
+        title: 'Error Rate by Provider (%)',
         query:
-          'histogram_quantile(0.95, sum by (le, model) (rate(llm_time_to_first_token_seconds_bucket[5m])))',
+          '100 * sum(rate(llm_requests_total{status="error"}[5m])) by (provider) / clamp_min(sum(rate(llm_requests_total[5m])) by (provider), 0.001)',
+      },
+      {
+        title: 'Wasted Tokens Burn Rate (tokens/min)',
+        query: 'sum(rate(llm_wasted_tokens_total[5m])) by (provider, model) * 60',
+      },
+      {
+        title: 'Retry & Rate Limit Pressure',
+        query: 'sum(rate(llm_request_retries_total[5m]) + rate(llm_rate_limits_total[5m])) by (provider)',
       },
     ];
+
+    const markdown = [
+      `# LLMScope Automated Incident Postmortem`,
+      `- **Generated At:** ${nowIso}`,
+      `- **Incident:** ${title}`,
+      `- **Severity:** ${severity.toUpperCase()}`,
+      ``,
+      `## Executive Summary`,
+      executiveSummary,
+      ``,
+      `## OpenTelemetry Span Attribution`,
+      `- **Root Cause Span:** \`LLM Provider Request\` (${shareOfDurationPct}% of trace latency, ${avgSpanMs}ms avg)`,
+      `- **Gateway Overhead:** ${gatewayOverheadPct}%`,
+      `- **Affected Target:** \`${affectedProvider} / ${affectedModel}\``,
+      ``,
+      `## Impact Metrics`,
+      `- **Error Rate:** ${errorRatePct}% | **p95 Latency:** ${p95LatencyMs}ms`,
+      `- **Wasted Tokens:** ${wastedTokens.toLocaleString()} (₹${wastedCostInr})`,
+      `- **FinOps Prevented Spend:** ₹${this.finopsState.preventedSpendInr}`,
+      ``,
+      `## Correlated Traces`,
+      ...correlatedTraces.map(
+        (t) => `- \`${t.traceId}\` (${t.requestId}) — **${t.model}** · ${t.status} · ${t.durationMs}ms · ${t.reason}`
+      ),
+      ``,
+      `## Recommended Remediation`,
+      ...remediationSteps.map((s, i) => `${i + 1}. ${s}`),
+    ].join('\n');
+
+    const report: AutomatedRcaReport = {
+      id: `rca_${crypto.randomBytes(4).toString('hex')}`,
+      generatedAt: nowIso,
+      title,
+      severity,
+      incidentType,
+      executiveSummary,
+      rootCauseSpan: {
+        spanName: 'LLM Provider Request',
+        shareOfDurationPct,
+        avgDurationMs: avgSpanMs,
+        gatewayOverheadPct,
+        affectedProvider,
+        affectedModel,
+      },
+      impactMetrics: {
+        errorRatePct,
+        p95LatencyMs,
+        wastedTokens,
+        wastedCostInr,
+        preventedSpendInr: this.finopsState.preventedSpendInr,
+        schemaValidityPct: this.canaryState.versions.canary.jsonSchemaValidPct,
+        affectedRequestsCount: failed.length,
+      },
+      correlatedTraces,
+      correlatedLogs,
+      promqlQueries,
+      remediationSteps,
+      markdown,
+    };
+
+    this.latestRca = report;
+    return report;
   }
-
-  const schemaValidityPct =
-    canary.canarySplitPct > 0
-      ? canary.versions.canary.jsonSchemaValidPct
-      : canary.versions.stable.jsonSchemaValidPct;
-
-  const preventedSpendInr =
-    Math.round(
-      ((overview.failoverState?.estimatedSavingsInr || 0) + finops.preventedSpendInr) * 100
-    ) / 100;
-
-  const affectedRequestsCount =
-    incidentType === 'provider_outage'
-      ? requests.filter((r) => r.status === 'error').length
-      : incidentType === 'runaway_agent_burn'
-        ? Math.max(finops.downgradedRequests, finops.duplicatePromptStreak)
-        : incidentType === 'silent_prompt_drift'
-          ? canary.versions.canary.requests
-          : requests.length;
-
-  const markdown = [
-    `# ${title}`,
-    `- **Report ID:** \`${rcaId}\``,
-    `- **Generated At:** ${nowIso}`,
-    `- **Severity:** ${severity.toUpperCase()}`,
-    `- **Engine:** LLMScope Deterministic Trace-to-Postmortem (₹0 / No Paid LLM Required)`,
-    ``,
-    `## Executive Summary`,
-    executiveSummary,
-    ``,
-    `## OpenTelemetry Root-Cause Span Breakdown`,
-    `- **Dominant Bottleneck Span:** \`${bottleneckName}\` (${bottleneckShare}% of trace duration, avg ${bottleneckAvg}ms)`,
-    `- **Gateway / Proxy Overhead:** ${gatewayOverheadPct}%`,
-    `- **Primary Scope:** \`${affectedProvider}\` / \`${affectedModel}\``,
-    ``,
-    `## Quantified Reliability & FinOps Impact`,
-    `| Metric | Observed Value |`,
-    `| --- | --- |`,
-    `| Error Rate | ${overview.kpis.errorRatePct.toFixed(2)}% |`,
-    `| p95 Latency | ${p95LatencyMs} ms |`,
-    `| JSON Schema Validity | ${schemaValidityPct.toFixed(1)}% |`,
-    `| Failed-Call Wasted Tokens | ${overview.aiSlis.wastedTokens.toLocaleString()} |`,
-    `| Estimated Waste | ₹${overview.aiSlis.wastedCostInr.toFixed(2)} |`,
-    `| Prevented Spend (Failover + FinOps) | ₹${preventedSpendInr.toFixed(2)} |`,
-    ``,
-    `## Correlated OpenTelemetry Traces`,
-    ...correlatedTraces.map(
-      (t) => `- \`${t.traceId}\` (${t.model}, ${t.status}, ${t.durationMs}ms) — ${t.reason}`
-    ),
-    ``,
-    `## Verification PromQL Queries (Grafana)`,
-    ...promqlQueries.flatMap((q) => [`### ${q.title}`, '```promql', q.query, '```']),
-    ``,
-    `## Recommended Remediation`,
-    ...remediationSteps.map((s, i) => `${i + 1}. ${s}`),
-  ].join('\n');
-
-  return {
-    id: rcaId,
-    generatedAt: nowIso,
-    title,
-    severity,
-    incidentType,
-    executiveSummary,
-    rootCauseSpan: {
-      spanName: bottleneckName,
-      shareOfDurationPct: bottleneckShare,
-      avgDurationMs: bottleneckAvg,
-      gatewayOverheadPct,
-      affectedProvider,
-      affectedModel,
-    },
-    impactMetrics: {
-      errorRatePct: overview.kpis.errorRatePct,
-      p95LatencyMs,
-      wastedTokens: overview.aiSlis.wastedTokens,
-      wastedCostInr: overview.aiSlis.wastedCostInr,
-      preventedSpendInr,
-      schemaValidityPct,
-      affectedRequestsCount,
-    },
-    correlatedTraces,
-    correlatedLogs,
-    promqlQueries,
-    remediationSteps,
-    markdown,
-  };
 }

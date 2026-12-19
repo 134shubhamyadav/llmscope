@@ -1,728 +1,586 @@
 import 'dotenv/config';
-import express from 'express';
-import path from 'path';
-import fs from 'fs';
-import { fileURLToPath } from 'url';
+import crypto from 'node:crypto';
+import fs from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import express, { type Express } from 'express';
 import { createServer as createViteServer } from 'vite';
-import { metricsRegistry } from './server/observability/metrics.ts';
-import { initTracing } from './server/observability/tracing.ts';
-import { telemetryStore } from './server/store.ts';
-import { testProviderConnection } from './server/providers/adapters.ts';
-import { isNonEmptyString, isPositiveNumber } from './server/security/redactor.ts';
 import type {
   AlertMetricType,
   AlertRule,
   AlertSeverity,
   Environment,
-  LogLevel,
-  ObservabilityHealthResponse,
   ProviderId,
   TimeRange,
-} from './src/types/telemetry.ts';
+} from './src/types/telemetry.js';
+import { TelemetryStore } from './server/store.js';
+import { renderPrometheusMetrics } from './server/observability/metrics.js';
+import {
+  createRateLimiter,
+  securityHeadersMiddleware,
+  toSafeErrorMessage,
+} from './server/security/middleware.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
+const VALID_PROVIDERS: ProviderId[] = ['openai', 'groq', 'openrouter', 'ollama'];
 
-initTracing();
+function isValidProvider(val: unknown): val is ProviderId {
+  return typeof val === 'string' && VALID_PROVIDERS.includes(val as ProviderId);
+}
 
-const VALID_TIME_RANGES = new Set<TimeRange>(['15m', '1h', '6h', '24h', '7d']);
-const VALID_PROVIDERS = new Set<ProviderId>(['openai', 'anthropic', 'ollama']);
-const VALID_ENVS = new Set<Environment>(['development', 'staging', 'production']);
-const VALID_SEVERITIES = new Set<AlertSeverity>(['critical', 'warning', 'info']);
-const VALID_ALERT_METRICS = new Set<AlertMetricType>([
-  'avg_latency_ms',
-  'p95_latency_ms',
-  'error_rate_pct',
-  'tokens_per_hour',
-  'daily_cost_inr',
-  'provider_unavailable',
-]);
-
-async function startServer() {
+export function createApiApp(customStore?: TelemetryStore): { app: Express; store: TelemetryStore } {
   const app = express();
-  const PORT = Number(process.env.PORT) || 3000;
+  const store = customStore || new TelemetryStore();
 
+  app.disable('x-powered-by');
+  app.use(securityHeadersMiddleware);
   app.use(express.json({ limit: '512kb' }));
 
-  // =========================================================================
-  // PROMETHEUS METRICS ENDPOINT (Scraped by Prometheus in docker-compose.yml)
-  // =========================================================================
+  const inferenceLimiter = createRateLimiter({
+    windowMs: 60_000,
+    maxRequests: 45,
+    keyPrefix: 'inference',
+  });
+
+  const apiReadLimiter = createRateLimiter({
+    windowMs: 60_000,
+    maxRequests: 300,
+    keyPrefix: 'api_read',
+  });
+
+  app.use('/api', apiReadLimiter);
+
+  // Prometheus scrape endpoint
   app.get('/metrics', async (_req, res) => {
     try {
-      res.set('Content-Type', metricsRegistry.contentType);
-      res.end(await metricsRegistry.metrics());
-    } catch {
-      res.status(500).json({ error: 'Failed to collect Prometheus metrics.' });
+      const output = await renderPrometheusMetrics();
+      res.set('Content-Type', 'text/plain; version=0.0.4; charset=utf-8');
+      res.send(output);
+    } catch (err) {
+      res.status(500).send(`# Failed to render metrics: ${toSafeErrorMessage(err)}`);
     }
   });
 
-  // =========================================================================
-  // HEALTH & OBSERVABILITY STACK STATUS (Honest connectivity reporting)
-  // =========================================================================
   app.get('/api/health', (_req, res) => {
-    const otlpEndpoint = process.env.OTEL_EXPORTER_OTLP_ENDPOINT?.trim() || null;
-    const payload: ObservabilityHealthResponse = {
-      status: 'ok',
-      demoMode: telemetryStore.settings.demoMode,
-      incidentActive: telemetryStore.incidentActive,
-      uptimeSeconds: Math.floor((Date.now() - telemetryStore.startedAt) / 1000),
-      services: {
-        prometheusMetricsEndpoint: {
-          available: true,
-          path: '/metrics',
-          status: 'active',
-        },
-        opentelemetrySdk: {
-          available: true,
-          otlpEndpointConfigured: Boolean(otlpEndpoint),
-          otlpEndpoint,
-          status: otlpEndpoint ? 'exporting_otlp' : 'active_in_memory',
-        },
-        lokiExporter: {
-          configured: Boolean(process.env.LOKI_URL?.trim()),
-          status: process.env.LOKI_URL?.trim() ? 'configured' : 'not_configured',
-        },
-        tempoBackend: {
-          configured: Boolean(process.env.TEMPO_URL?.trim() || otlpEndpoint),
-          status: process.env.TEMPO_URL?.trim() || otlpEndpoint ? 'configured' : 'not_configured',
-        },
-        grafanaDashboard: {
-          provisioningFileIncluded: true,
-          localUrl: process.env.GRAFANA_URL || 'http://localhost:3001',
-        },
-      },
+    res.json(store.getHealth());
+  });
+
+  app.get('/api/overview', (req, res) => {
+    const range = (req.query.range as TimeRange) || '24h';
+    const environment = (req.query.environment as Environment | 'all') || 'all';
+    const provider = (req.query.provider as ProviderId | 'all') || 'all';
+    const model = (req.query.model as string | 'all') || 'all';
+    res.json(store.getOverview({ range, environment, provider, model }));
+  });
+
+  // Live or Demo Inference (non-streaming)
+  app.post('/api/inference', inferenceLimiter, async (req, res) => {
+    const { provider, model, prompt, systemPrompt, maxTokens, temperature } = req.body as {
+      provider?: ProviderId;
+      model?: string;
+      prompt?: string;
+      systemPrompt?: string;
+      maxTokens?: number;
+      temperature?: number;
     };
-    res.json(payload);
-  });
 
-  // =========================================================================
-  // OVERVIEW TELEMETRY
-  // =========================================================================
-  app.get('/api/telemetry/overview', (req, res) => {
-    const rawRange = String(req.query.timeRange || '24h') as TimeRange;
-    const timeRange: TimeRange = VALID_TIME_RANGES.has(rawRange) ? rawRange : '24h';
-    const rawEnv = String(req.query.environment || 'all');
-    const environment = VALID_ENVS.has(rawEnv as Environment)
-      ? (rawEnv as Environment)
-      : 'all';
-    const rawProv = String(req.query.provider || 'all');
-    const provider = VALID_PROVIDERS.has(rawProv as ProviderId)
-      ? (rawProv as ProviderId)
-      : 'all';
-    const model = String(req.query.model || 'all');
-
-    res.json(
-      telemetryStore.getOverview({
-        timeRange,
-        environment,
-        provider,
-        model,
-      })
-    );
-  });
-
-  app.post('/api/telemetry/live-tick', (req, res) => {
-    const rawRange = String(req.body?.timeRange || '24h') as TimeRange;
-    const timeRange: TimeRange = VALID_TIME_RANGES.has(rawRange) ? rawRange : '24h';
-    const rawEnv = String(req.body?.environment || 'all');
-    const environment = VALID_ENVS.has(rawEnv as Environment)
-      ? (rawEnv as Environment)
-      : 'all';
-    const rawProv = String(req.body?.provider || 'all');
-    const provider = VALID_PROVIDERS.has(rawProv as ProviderId)
-      ? (rawProv as ProviderId)
-      : 'all';
-    const model = String(req.body?.model || 'all');
-
-    const emitted = telemetryStore.generateLiveTick();
-    res.json({
-      event: emitted.request,
-      overview: telemetryStore.getOverview({
-        timeRange,
-        environment,
-        provider,
-        model,
-      }),
-      recentRequests: telemetryStore.requests.slice(0, 60),
-      recentTraces: telemetryStore.traces.slice(0, 40),
-      recentLogs: telemetryStore.logs.slice(0, 60),
-    });
-  });
-
-  app.post('/api/telemetry/probe', async (req, res) => {
-    const body = req.body || {};
-    const validScenarios = new Set([
-      'normal',
-      'pii_leak',
-      'prompt_injection',
-      'timeout_spike',
-      'traffic_burst',
-    ]);
-    const scenario = validScenarios.has(body.scenario) ? body.scenario : 'normal';
-    const provider = VALID_PROVIDERS.has(body.provider) ? (body.provider as ProviderId) : 'openai';
-    const model = isNonEmptyString(body.model, 80) ? body.model.trim() : undefined;
-    const prompt = isNonEmptyString(body.prompt, 1500) ? body.prompt.trim() : undefined;
+    if (!isValidProvider(provider)) {
+      res.status(400).json({ error: `Invalid provider. Must be one of: ${VALID_PROVIDERS.join(', ')}` });
+      return;
+    }
+    if (!model || typeof model !== 'string' || model.trim().length === 0 || model.length > 120) {
+      res.status(400).json({ error: 'Model ID is required (max 120 characters).' });
+      return;
+    }
+    if (!prompt || typeof prompt !== 'string' || prompt.trim().length === 0) {
+      res.status(400).json({ error: 'Prompt text is required.' });
+      return;
+    }
+    if (prompt.length > 16_000) {
+      res.status(400).json({ error: 'Prompt exceeds maximum length (16,000 characters).' });
+      return;
+    }
 
     try {
-      const result = await telemetryStore.runLiveProbe({
-        prompt,
+      const result = await store.executeInference({
         provider,
-        model,
-        scenario,
+        model: model.trim(),
+        prompt: prompt.trim(),
+        systemPrompt: typeof systemPrompt === 'string' ? systemPrompt.slice(0, 4000) : undefined,
+        maxTokens:
+          typeof maxTokens === 'number' ? Math.min(2048, Math.max(16, Math.round(maxTokens))) : 512,
+        temperature:
+          typeof temperature === 'number' ? Math.min(2, Math.max(0, temperature)) : 0.3,
       });
-      res.status(201).json(result);
-    } catch {
-      res.status(500).json({ error: 'Live probe execution failed.' });
+
+      const statusCode = result.request.status === 'error' ? result.request.httpStatus || 502 : 200;
+      res.status(statusCode).json({
+        request: result.request,
+        trace: result.trace,
+        responseText: result.responseText,
+      });
+    } catch (err) {
+      res.status(500).json({ error: toSafeErrorMessage(err) });
     }
   });
 
-  // =========================================================================
-  // REQUESTS MONITORING
-  // =========================================================================
-  app.get('/api/requests', (req, res) => {
-    const provider = String(req.query.provider || 'all');
-    const model = String(req.query.model || 'all');
-    const status = String(req.query.status || 'all');
-    const environment = String(req.query.environment || 'all');
-    const search = String(req.query.search || '').trim().toLowerCase();
-    const minLatency = Number(req.query.minLatencyMs || 0);
+  // Live or Demo Streaming Inference (Server-Sent Events)
+  app.post('/api/inference/stream', inferenceLimiter, async (req, res) => {
+    const { provider, model, prompt, systemPrompt, maxTokens, temperature } = req.body as {
+      provider?: ProviderId;
+      model?: string;
+      prompt?: string;
+      systemPrompt?: string;
+      maxTokens?: number;
+      temperature?: number;
+    };
 
-    const items = telemetryStore.requests.filter((r) => {
-      if (provider !== 'all' && r.provider !== provider) return false;
-      if (model !== 'all' && r.model !== model) return false;
-      if (status !== 'all' && r.status !== status) return false;
-      if (environment !== 'all' && r.environment !== environment) return false;
-      if (Number.isFinite(minLatency) && minLatency > 0 && r.latencyMs < minLatency) {
-        return false;
-      }
-      if (
-        search &&
-        !r.id.toLowerCase().includes(search) &&
-        !r.traceId.toLowerCase().includes(search) &&
-        !r.model.toLowerCase().includes(search) &&
-        !r.provider.toLowerCase().includes(search)
-      ) {
-        return false;
-      }
-      return true;
-    });
-
-    res.json({
-      total: items.length,
-      requests: items.slice(0, 200),
-    });
-  });
-
-  app.get('/api/requests/:id', (req, res) => {
-    const record = telemetryStore.requests.find((r) => r.id === req.params.id);
-    if (!record) {
-      res.status(404).json({ error: 'Request record not found.' });
+    if (!isValidProvider(provider)) {
+      res.status(400).json({ error: `Invalid provider. Must be one of: ${VALID_PROVIDERS.join(', ')}` });
       return;
     }
-    const trace = telemetryStore.traces.find((t) => t.traceId === record.traceId) || null;
-    const logs = telemetryStore.logs.filter(
-      (l) => l.requestId === record.id || l.traceId === record.traceId
-    );
-    res.json({ request: record, trace, logs });
-  });
-
-  // =========================================================================
-  // DISTRIBUTED TRACES (TEMPO-STYLE)
-  // =========================================================================
-  app.get('/api/traces', (req, res) => {
-    const provider = String(req.query.provider || 'all');
-    const status = String(req.query.status || 'all');
-    const slowOnly = req.query.slowOnly === 'true';
-    const search = String(req.query.search || '').trim().toLowerCase();
-
-    const items = telemetryStore.traces.filter((t) => {
-      if (provider !== 'all' && t.provider !== provider) return false;
-      if (status !== 'all' && t.status !== status) return false;
-      if (slowOnly && !t.hasSlowSpan) return false;
-      if (
-        search &&
-        !t.traceId.toLowerCase().includes(search) &&
-        !t.requestId.toLowerCase().includes(search) &&
-        !t.model.toLowerCase().includes(search)
-      ) {
-        return false;
-      }
-      return true;
-    });
-
-    res.json({
-      total: items.length,
-      traces: items.slice(0, 120),
-    });
-  });
-
-  app.get('/api/traces/:traceId', (req, res) => {
-    const trace = telemetryStore.traces.find((t) => t.traceId === req.params.traceId);
-    if (!trace) {
-      res.status(404).json({ error: 'Trace not found.' });
+    if (!model || typeof model !== 'string' || model.trim().length === 0) {
+      res.status(400).json({ error: 'Model ID is required.' });
       return;
     }
-    const request = telemetryStore.requests.find((r) => r.traceId === trace.traceId) || null;
-    const logs = telemetryStore.logs.filter((l) => l.traceId === trace.traceId);
-    res.json({ trace, request, logs });
+    if (!prompt || typeof prompt !== 'string' || prompt.trim().length === 0 || prompt.length > 16_000) {
+      res.status(400).json({ error: 'Prompt text is required (1–16,000 characters).' });
+      return;
+    }
+
+    res.setHeader('Content-Type', 'text/event-stream; charset=utf-8');
+    res.setHeader('Cache-Control', 'no-cache, no-transform');
+    res.setHeader('Connection', 'keep-alive');
+    res.flushHeaders?.();
+
+    const writeEvent = (event: string, data: unknown) => {
+      res.write(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`);
+    };
+
+    try {
+      const result = await store.executeStreamingInference(
+        {
+          provider,
+          model: model.trim(),
+          prompt: prompt.trim(),
+          systemPrompt: typeof systemPrompt === 'string' ? systemPrompt.slice(0, 4000) : undefined,
+          maxTokens:
+            typeof maxTokens === 'number' ? Math.min(2048, Math.max(16, Math.round(maxTokens))) : 512,
+          temperature:
+            typeof temperature === 'number' ? Math.min(2, Math.max(0, temperature)) : 0.3,
+        },
+        {
+          onChunk: (delta) => writeEvent('chunk', { delta }),
+        }
+      );
+
+      writeEvent('done', {
+        request: result.request,
+        trace: result.trace,
+        responseText: result.responseText,
+      });
+      res.end();
+    } catch (err) {
+      writeEvent('error', { error: toSafeErrorMessage(err) });
+      res.end();
+    }
   });
 
-  // =========================================================================
-  // STRUCTURED LOGS (LOKI-STYLE)
-  // =========================================================================
-  app.get('/api/logs', (req, res) => {
-    const level = String(req.query.level || 'all') as LogLevel | 'all';
-    const provider = String(req.query.provider || 'all');
-    const requestId = String(req.query.requestId || '').trim().toLowerCase();
-    const traceId = String(req.query.traceId || '').trim().toLowerCase();
-    const search = String(req.query.search || '').trim().toLowerCase();
-
-    const items = telemetryStore.logs.filter((l) => {
-      if (level !== 'all' && l.level !== level) return false;
-      if (provider !== 'all' && l.provider !== provider) return false;
-      if (requestId && !(l.requestId || '').toLowerCase().includes(requestId)) return false;
-      if (traceId && !(l.traceId || '').toLowerCase().includes(traceId)) return false;
-      if (
-        search &&
-        !l.message.toLowerCase().includes(search) &&
-        !l.service.toLowerCase().includes(search) &&
-        !l.model.toLowerCase().includes(search) &&
-        !(l.requestId || '').toLowerCase().includes(search) &&
-        !(l.traceId || '').toLowerCase().includes(search)
-      ) {
-        return false;
-      }
-      return true;
-    });
-
-    res.json({
-      total: items.length,
-      logs: items.slice(0, 200),
-    });
-  });
-
-  // =========================================================================
-  // PROVIDERS & MULTI-MODEL MANAGEMENT
-  // =========================================================================
+  // Providers & Models
   app.get('/api/providers', (_req, res) => {
-    const overview = telemetryStore.getOverview({ timeRange: '24h' });
     res.json({
-      providers: telemetryStore.providers,
-      modelStats: overview.modelComparison,
+      demoMode: store.settings.demoMode,
+      dataState: store.getDataState(),
+      providers: store.providers,
+      pricing: store.pricing.list(),
     });
+  });
+
+  app.post('/api/providers/:id/test', inferenceLimiter, async (req, res) => {
+    const id = req.params.id;
+    if (!isValidProvider(id)) {
+      res.status(404).json({ error: 'Unknown provider' });
+      return;
+    }
+    const result = await store.testProvider(id);
+    res.json({ result, providers: store.providers });
+  });
+
+  app.get('/api/providers/:id/discover', inferenceLimiter, async (req, res) => {
+    const id = req.params.id;
+    if (!isValidProvider(id)) {
+      res.status(404).json({ error: 'Unknown provider' });
+      return;
+    }
+    const discovery = await store.discoverModels(id);
+    res.json({ ...discovery, providers: store.providers });
   });
 
   app.patch('/api/providers/:id', (req, res) => {
-    const id = req.params.id as ProviderId;
-    const prov = telemetryStore.providers.find((p) => p.id === id);
-    if (!prov) {
-      res.status(404).json({ error: 'Provider not found.' });
+    const id = req.params.id;
+    const provider = store.providers.find((p) => p.id === id);
+    if (!provider) {
+      res.status(404).json({ error: 'Provider not found' });
       return;
     }
-
     if (typeof req.body.enabled === 'boolean') {
-      prov.enabled = req.body.enabled;
+      provider.enabled = req.body.enabled;
     }
-
-    if (typeof req.body.defaultModelId === 'string') {
-      const target = prov.models.find((m) => m.id === req.body.defaultModelId);
-      if (target) {
-        for (const m of prov.models) {
-          m.isDefault = m.id === target.id;
-        }
-      }
+    if (Array.isArray(req.body.models)) {
+      provider.models = req.body.models;
     }
-
-    if (typeof req.body.toggleModelId === 'string' && typeof req.body.modelEnabled === 'boolean') {
-      const target = prov.models.find((m) => m.id === req.body.toggleModelId);
-      if (target) {
-        target.enabled = req.body.modelEnabled;
-      }
-    }
-
-    res.json({ provider: prov });
+    res.json({ provider, providers: store.providers });
   });
 
-  app.post('/api/providers/:id/models', (req, res) => {
-    const id = req.params.id as ProviderId;
-    const prov = telemetryStore.providers.find((p) => p.id === id);
-    if (!prov) {
-      res.status(404).json({ error: 'Provider not found.' });
+  app.patch('/api/pricing', (req, res) => {
+    const { modelId, inputPer1MUsd, outputPer1MUsd, verified, notes, provider } = req.body;
+    if (!modelId || typeof modelId !== 'string') {
+      res.status(400).json({ error: 'modelId is required' });
       return;
     }
-    const { modelId, name, contextWindow, description, inputPer1MUsd, outputPer1MUsd } = req.body || {};
-    if (!isNonEmptyString(modelId, 80) || !isNonEmptyString(name, 80)) {
-      res.status(400).json({ error: 'Valid modelId and name are required.' });
-      return;
-    }
-    const cleanId = modelId.trim().toLowerCase().replace(/[^a-z0-9._-]/g, '-');
-    if (prov.models.some((m) => m.id === cleanId)) {
-      res.status(409).json({ error: 'Model ID already exists under this provider.' });
-      return;
-    }
-    const newModel = {
-      id: cleanId,
-      name: name.trim(),
-      provider: id,
-      enabled: true,
-      isDefault: false,
-      contextWindow: isPositiveNumber(Number(contextWindow), 2_000_000)
-        ? Number(contextWindow)
-        : 128000,
-      description: isNonEmptyString(description, 240)
-        ? description.trim()
-        : 'Custom configured model.',
-    };
-    prov.models.push(newModel);
-
-    telemetryStore.pricing.push({
-      modelId: cleanId,
-      provider: id,
-      displayName: name.trim(),
-      inputPer1MUsd: isPositiveNumber(Number(inputPer1MUsd), 500) ? Number(inputPer1MUsd) : 0,
-      outputPer1MUsd: isPositiveNumber(Number(outputPer1MUsd), 500) ? Number(outputPer1MUsd) : 0,
-      verified: false,
-      notes: 'User-added model pricing estimate.',
+    const updated = store.pricing.upsert({
+      modelId: modelId.trim(),
+      provider: isValidProvider(provider) ? provider : undefined,
+      inputPer1MUsd: Number(inputPer1MUsd),
+      outputPer1MUsd: Number(outputPer1MUsd),
+      verified: typeof verified === 'boolean' ? verified : true,
+      notes: typeof notes === 'string' ? notes.slice(0, 200) : undefined,
     });
-
-    res.status(201).json({ model: newModel, provider: prov });
+    for (const r of store.requests) {
+      if (r.model === modelId) {
+        const c = store.pricing.calculateCost(
+          r.model,
+          r.inputTokens,
+          r.outputTokens,
+          store.settings.usdToInrRate,
+          r.provider
+        );
+        r.estimatedCostUsd = c.usd;
+        r.estimatedCostInr = c.inr;
+      }
+    }
+    res.json({ updated, pricing: store.pricing.list() });
   });
 
-  app.post('/api/providers/:id/test', async (req, res) => {
-    const id = req.params.id as ProviderId;
-    const prov = telemetryStore.providers.find((p) => p.id === id);
-    if (!prov) {
-      res.status(404).json({ error: 'Provider not found.' });
-      return;
-    }
-    const result = await testProviderConnection(id);
-    prov.lastTestedAt = new Date().toISOString();
-    prov.lastTestMessage = result.message;
-    if (!telemetryStore.incidentActive) {
-      prov.connectionStatus = result.ok
-        ? 'connected'
-        : telemetryStore.settings.demoMode && result.status === 'unconfigured'
-          ? 'demo_simulated'
-          : result.status;
-    }
-    res.json({ result, provider: prov });
-  });
-
-  // =========================================================================
-  // MODEL COMPARISON
-  // =========================================================================
+  // Model Comparison
   app.get('/api/compare/history', (_req, res) => {
-    res.json({
-      history: telemetryStore.comparisonHistory,
-      demoMode: telemetryStore.settings.demoMode,
-    });
+    res.json({ history: store.comparisonHistory });
   });
 
-  app.post('/api/compare/run', async (req, res) => {
-    const { prompt, models } = req.body || {};
-    if (!isNonEmptyString(prompt, 2000)) {
-      res.status(400).json({ error: 'Please provide a prompt between 1 and 2,000 characters.' });
+  app.post('/api/compare/run', inferenceLimiter, async (req, res) => {
+    const { prompt, models } = req.body as {
+      prompt?: string;
+      models?: Array<{ provider: ProviderId; model: string }>;
+    };
+    if (!prompt || typeof prompt !== 'string' || !prompt.trim()) {
+      res.status(400).json({ error: 'Prompt is required' });
       return;
     }
     if (!Array.isArray(models) || models.length < 2 || models.length > 3) {
-      res.status(400).json({ error: 'Select 2 or 3 models to compare.' });
+      res.status(400).json({ error: 'Select 2 or 3 models to compare' });
       return;
     }
-
-    const validated: Array<{ provider: ProviderId; model: string }> = [];
-    for (const item of models) {
-      if (
-        !item ||
-        !VALID_PROVIDERS.has(item.provider) ||
-        !isNonEmptyString(item.model, 80)
-      ) {
-        res.status(400).json({ error: 'Invalid provider or model selection.' });
-        return;
-      }
-      validated.push({ provider: item.provider, model: item.model.trim() });
+    if (!models.every((m) => isValidProvider(m.provider) && typeof m.model === 'string' && m.model.trim())) {
+      res.status(400).json({ error: 'All selected models must specify a valid provider and model ID' });
+      return;
     }
-
     try {
-      const run = await telemetryStore.runComparison(prompt, validated);
-      res.status(201).json({ run });
-    } catch {
-      res.status(500).json({ error: 'Comparison run failed unexpectedly.' });
+      const run = await store.runComparison({ prompt: prompt.trim(), models });
+      res.json({ run, history: store.comparisonHistory });
+    } catch (err) {
+      res.status(500).json({ error: toSafeErrorMessage(err) });
     }
   });
 
-  // =========================================================================
-  // ALERTS MANAGEMENT
-  // =========================================================================
+  // Requests Explorer (with pagination)
+  app.get('/api/requests', (req, res) => {
+    const limit = Number(req.query.limit) || 120;
+    const offset = Number(req.query.offset) || 0;
+    res.json(store.getRequestsFiltered(limit, offset));
+  });
+
+  app.get('/api/requests/:id', (req, res) => {
+    const item = store.requests.find((r) => r.id === req.params.id);
+    if (!item) {
+      res.status(404).json({ error: 'Request not found' });
+      return;
+    }
+    const relatedTrace = store.traces.find((t) => t.traceId === item.traceId) || null;
+    const relatedLogs = store.logs.filter(
+      (l) => l.requestId === item.id || l.traceId === item.traceId
+    );
+    res.json({ request: item, trace: relatedTrace, logs: relatedLogs });
+  });
+
+  // Distributed Traces
+  app.get('/api/traces', (req, res) => {
+    const limit = Number(req.query.limit) || 120;
+    const traces = store.getTracesFiltered(limit);
+    res.json({ total: traces.length, traces });
+  });
+
+  app.get('/api/traces/:traceId', (req, res) => {
+    const trace = store.traces.find((t) => t.traceId === req.params.traceId);
+    if (!trace) {
+      res.status(404).json({ error: 'Trace not found' });
+      return;
+    }
+    res.json({ trace });
+  });
+
+  // Structured Logs (with pagination)
+  app.get('/api/logs', (req, res) => {
+    const limit = Number(req.query.limit) || 150;
+    const offset = Number(req.query.offset) || 0;
+    res.json(store.getLogsFiltered(limit, offset));
+  });
+
+  // Alerts CRUD + History
   app.get('/api/alerts', (_req, res) => {
     res.json({
-      rules: telemetryStore.alertRules,
-      events: telemetryStore.alertEvents,
+      rules: store.alertRules,
+      events: store.alertEvents,
+      deliveryChannel: 'in_app_only',
     });
   });
 
   app.post('/api/alerts', (req, res) => {
-    const { name, metric, threshold, severity, providerScope, description } = req.body || {};
-    if (!isNonEmptyString(name, 120)) {
-      res.status(400).json({ error: 'Alert rule name is required.' });
+    const { name, metric, threshold, severity, providerScope, description } = req.body as {
+      name?: string;
+      metric?: AlertMetricType;
+      threshold?: number;
+      severity?: AlertSeverity;
+      providerScope?: ProviderId | 'all';
+      description?: string;
+    };
+    if (!name || !metric || typeof Number(threshold) !== 'number' || Number.isNaN(Number(threshold))) {
+      res.status(400).json({ error: 'name, metric, and numeric threshold are required' });
       return;
     }
-    if (!VALID_ALERT_METRICS.has(metric)) {
-      res.status(400).json({ error: 'Unsupported alert metric type.' });
-      return;
-    }
-    if (!isPositiveNumber(Number(threshold), 10_000_000)) {
-      res.status(400).json({ error: 'Threshold must be a valid non-negative number.' });
-      return;
-    }
-    const sev: AlertSeverity = VALID_SEVERITIES.has(severity) ? severity : 'warning';
-    const scope: ProviderId | 'all' = VALID_PROVIDERS.has(providerScope) ? providerScope : 'all';
-
-    const unitByMetric: Record<AlertMetricType, string> = {
+    const unitMap: Record<AlertMetricType, string> = {
       avg_latency_ms: 'ms',
       p95_latency_ms: 'ms',
       error_rate_pct: '%',
       tokens_per_hour: 'tokens',
       daily_cost_inr: 'INR',
       provider_unavailable: 'incidents',
+      guardrail_violation_rate_pct: '%',
     };
-
     const rule: AlertRule = {
-      id: `rule_${Date.now().toString(36)}`,
-      name: name.trim(),
+      id: `rule_${crypto.randomBytes(4).toString('hex')}`,
+      name: name.trim().slice(0, 80),
       metric,
       condition: 'gt',
       threshold: Number(threshold),
-      unit: unitByMetric[metric as AlertMetricType],
-      severity: sev,
-      providerScope: scope,
+      unit: unitMap[metric] || '',
+      severity: severity || 'warning',
+      providerScope:
+        providerScope === 'all' || isValidProvider(providerScope) ? providerScope : 'all',
       enabled: true,
-      description: isNonEmptyString(description, 240)
-        ? description.trim()
-        : `Trigger ${sev} alert when ${metric} exceeds ${threshold}.`,
+      description: (description || `Triggers when ${metric} exceeds ${threshold}`).slice(0, 240),
       createdAt: new Date().toISOString(),
     };
-
-    telemetryStore.alertRules.unshift(rule);
-    res.status(201).json({ rule });
+    store.alertRules.unshift(rule);
+    store.recomputeAlerts();
+    res.status(201).json({ rule, rules: store.alertRules, events: store.alertEvents });
   });
 
   app.patch('/api/alerts/:id', (req, res) => {
-    const rule = telemetryStore.alertRules.find((r) => r.id === req.params.id);
+    const rule = store.alertRules.find((r) => r.id === req.params.id);
     if (!rule) {
-      res.status(404).json({ error: 'Alert rule not found.' });
+      res.status(404).json({ error: 'Alert rule not found' });
       return;
     }
-    if (isNonEmptyString(req.body.name, 120)) rule.name = req.body.name.trim();
-    if (isPositiveNumber(Number(req.body.threshold), 10_000_000)) {
-      rule.threshold = Number(req.body.threshold);
+    if (typeof req.body.name === 'string') rule.name = req.body.name.trim().slice(0, 80);
+    if (typeof req.body.threshold === 'number' && !Number.isNaN(req.body.threshold)) {
+      rule.threshold = req.body.threshold;
     }
-    if (VALID_SEVERITIES.has(req.body.severity)) rule.severity = req.body.severity;
+    if (typeof req.body.severity === 'string') rule.severity = req.body.severity;
     if (typeof req.body.enabled === 'boolean') rule.enabled = req.body.enabled;
-    if (isNonEmptyString(req.body.description, 240)) {
-      rule.description = req.body.description.trim();
+    if (typeof req.body.description === 'string') {
+      rule.description = req.body.description.slice(0, 240);
     }
-    res.json({ rule });
+    store.recomputeAlerts();
+    res.json({ rule, rules: store.alertRules, events: store.alertEvents });
   });
 
   app.delete('/api/alerts/:id', (req, res) => {
-    const idx = telemetryStore.alertRules.findIndex((r) => r.id === req.params.id);
-    if (idx === -1) {
-      res.status(404).json({ error: 'Alert rule not found.' });
+    const before = store.alertRules.length;
+    store.alertRules = store.alertRules.filter((r) => r.id !== req.params.id);
+    if (store.alertRules.length === before) {
+      res.status(404).json({ error: 'Alert rule not found' });
       return;
     }
-    telemetryStore.alertRules.splice(idx, 1);
-    res.json({ deleted: true });
+    store.recomputeAlerts();
+    res.json({ rules: store.alertRules, events: store.alertEvents });
   });
 
-  // =========================================================================
-  // SETTINGS & PRICING REGISTRY
-  // =========================================================================
-  app.get('/api/settings', (_req, res) => {
-    res.json({
-      settings: telemetryStore.settings,
-      pricing: telemetryStore.pricing,
-    });
-  });
-
-  app.put('/api/settings', (req, res) => {
-    const body = req.body || {};
-    if (isNonEmptyString(body.workspaceName, 80)) {
-      telemetryStore.settings.workspaceName = body.workspaceName.trim();
-    }
-    if (VALID_ENVS.has(body.environment)) {
-      telemetryStore.settings.environment = body.environment;
-    }
-    if (body.currency === 'INR' || body.currency === 'USD') {
-      telemetryStore.settings.currency = body.currency;
-    }
-    if (isPositiveNumber(Number(body.usdToInrRate), 500) && Number(body.usdToInrRate) >= 1) {
-      telemetryStore.settings.usdToInrRate = Number(body.usdToInrRate);
-      telemetryStore.recalculateCosts();
-    }
-    if (isNonEmptyString(body.timezone, 60)) {
-      telemetryStore.settings.timezone = body.timezone.trim();
-    }
-    if (typeof body.demoMode === 'boolean') {
-      telemetryStore.settings.demoMode = body.demoMode;
-    }
-    if (isPositiveNumber(Number(body.metricsIntervalSec), 3600) && Number(body.metricsIntervalSec) >= 5) {
-      telemetryStore.settings.metricsIntervalSec = Number(body.metricsIntervalSec);
-    }
-    if (
-      typeof body.traceSamplingRate === 'number' &&
-      body.traceSamplingRate >= 0.05 &&
-      body.traceSamplingRate <= 1
-    ) {
-      telemetryStore.settings.traceSamplingRate = body.traceSamplingRate;
-    }
-    if (isPositiveNumber(Number(body.logRetentionDays), 365) && Number(body.logRetentionDays) >= 1) {
-      telemetryStore.settings.logRetentionDays = Number(body.logRetentionDays);
-    }
-    if (typeof body.redactSensitiveLogs === 'boolean') {
-      telemetryStore.settings.redactSensitiveLogs = body.redactSensitiveLogs;
-    }
-    if (typeof body.logPromptsEnabled === 'boolean') {
-      telemetryStore.settings.logPromptsEnabled = body.logPromptsEnabled;
-    }
-
-    res.json({ settings: telemetryStore.settings });
-  });
-
-  app.put('/api/pricing', (req, res) => {
-    const { modelId, inputPer1MUsd, outputPer1MUsd, verified, notes } = req.body || {};
-    const entry = telemetryStore.pricing.find((p) => p.modelId === modelId);
-    if (!entry) {
-      res.status(404).json({ error: 'Model pricing entry not found.' });
-      return;
-    }
-    if (isPositiveNumber(Number(inputPer1MUsd), 500)) {
-      entry.inputPer1MUsd = Number(inputPer1MUsd);
-    }
-    if (isPositiveNumber(Number(outputPer1MUsd), 500)) {
-      entry.outputPer1MUsd = Number(outputPer1MUsd);
-    }
-    if (typeof verified === 'boolean') {
-      entry.verified = verified;
-    }
-    if (isNonEmptyString(notes, 180)) {
-      entry.notes = notes.trim();
-    }
-
-    telemetryStore.recalculateCosts();
-    res.json({ pricing: telemetryStore.pricing });
-  });
-
-  // =========================================================================
-  // DEMO INCIDENT CONTROLS
-  // =========================================================================
-  app.post('/api/demo/incident', (_req, res) => {
-    const result = telemetryStore.simulateIncident();
-    res.json({
-      incidentActive: true,
-      ...result,
-    });
-  });
-
-  app.post('/api/demo/resolve', (_req, res) => {
-    telemetryStore.resolveIncident();
-    res.json({ incidentActive: false });
-  });
-
-  app.post('/api/demo/failover', (req, res) => {
-    const target = req.body?.targetModel === 'gpt-4o-mini' ? 'gpt-4o-mini' : 'llama-3.1';
-    const result = telemetryStore.activateAutoFailover(target);
+  // Incident & Failover Simulation
+  app.post('/api/incidents/simulate', (_req, res) => {
+    const result = store.triggerIncident();
     res.json(result);
   });
 
-  app.post('/api/demo/reset', (_req, res) => {
-    telemetryStore.resetDemoData();
-    res.json({ reset: true, incidentActive: false });
+  app.post('/api/incidents/failover', (req, res) => {
+    const target = isValidProvider(req.body?.targetProvider) ? req.body.targetProvider : 'ollama';
+    const result = store.activateFailover(target);
+    res.json(result);
   });
 
-  app.get('/api/observability/promql-alerts', (_req, res) => {
-    const rulesPath = path.resolve(__dirname, 'observability', 'prometheus-alerts.yml');
-    if (fs.existsSync(rulesPath)) {
-      res.json({ filename: 'observability/prometheus-alerts.yml', yaml: fs.readFileSync(rulesPath, 'utf-8') });
-    } else {
-      res.status(404).json({ error: 'Prometheus alert rules file not found.' });
+  app.post('/api/incidents/reset', (_req, res) => {
+    const result = store.resetIncident();
+    res.json(result);
+  });
+
+  // AI-Powered Incident Investigation
+  app.post('/api/incidents/investigate', inferenceLimiter, async (req, res) => {
+    const { preferredProvider, preferredModel, focusQuestion } = (req.body || {}) as {
+      preferredProvider?: ProviderId;
+      preferredModel?: string;
+      focusQuestion?: string;
+    };
+    try {
+      const report = await store.investigateIncidentWithAI({
+        preferredProvider: isValidProvider(preferredProvider) ? preferredProvider : undefined,
+        preferredModel: typeof preferredModel === 'string' ? preferredModel.slice(0, 100) : undefined,
+        focusQuestion: typeof focusQuestion === 'string' ? focusQuestion.slice(0, 500) : undefined,
+      });
+      res.json({ report });
+    } catch (err) {
+      res.status(500).json({ error: toSafeErrorMessage(err) });
     }
   });
 
-  // =========================================================================
-  // RELIABILITY & FINOPS COMMAND CENTER (DRIFT CANARY + KILL-SWITCH + AUTO-RCA)
-  // =========================================================================
-  app.get('/api/reliability/state', (_req, res) => {
-    res.json(telemetryStore.getReliabilityState());
+  // Demo Stream Tick (no-op in LIVE mode!)
+  app.post('/api/telemetry/live-tick', (_req, res) => {
+    const result = store.emitLiveTick();
+    if (!result) {
+      res.json({ skipped: true, reason: 'Synthetic demo ticks are disabled in LIVE mode.' });
+      return;
+    }
+    res.json(result);
   });
 
-  app.post('/api/reliability/canary/deploy', (req, res) => {
-    const splitPct = req.body?.splitPct === 100 ? 100 : 50;
-    const canary = telemetryStore.deployPromptCanary(splitPct);
+  app.post('/api/telemetry/probe', inferenceLimiter, async (req, res) => {
+    try {
+      const { prompt, provider, model, scenario } = req.body as {
+        prompt?: string;
+        provider?: ProviderId;
+        model?: string;
+        scenario?: 'normal' | 'pii_leak' | 'prompt_injection' | 'timeout_spike' | 'traffic_burst';
+      };
+      const result = await store.runLiveProbe({
+        prompt,
+        provider: isValidProvider(provider) ? provider : 'openai',
+        model,
+        scenario,
+      });
+      res.json(result);
+    } catch (err) {
+      res.status(500).json({ error: toSafeErrorMessage(err) });
+    }
+  });
+
+  // Reliability Engine: Prompt Canary, FinOps Kill-Switch, Deterministic Auto-RCA
+  app.get('/api/reliability/dashboard', (_req, res) => {
+    res.json(store.getReliabilityDashboard());
+  });
+
+  app.post('/api/reliability/canary/drift', (_req, res) => {
+    const canary = store.reliability.triggerSilentPromptDrift();
     res.json({ canary });
   });
 
   app.post('/api/reliability/canary/rollback', (_req, res) => {
-    const canary = telemetryStore.rollbackPromptCanary();
+    const canary = store.reliability.rollbackCanaryToStable();
     res.json({ canary });
   });
 
-  app.put('/api/reliability/finops/policy', (req, res) => {
-    const finops = telemetryStore.updateFinOpsPolicy({
+  app.post('/api/reliability/canary/promote', (_req, res) => {
+    const canary = store.reliability.promoteCanary();
+    res.json({ canary });
+  });
+
+  app.patch('/api/reliability/finops/policy', (req, res) => {
+    const { hourlyBudgetCapInr, autoDowngradeEnabled } = req.body || {};
+    const finops = store.reliability.updateFinOpsPolicy({
       hourlyBudgetCapInr:
-        req.body?.hourlyBudgetCapInr !== undefined ? Number(req.body.hourlyBudgetCapInr) : undefined,
+        typeof hourlyBudgetCapInr === 'number' ? hourlyBudgetCapInr : undefined,
       autoDowngradeEnabled:
-        typeof req.body?.autoDowngradeEnabled === 'boolean'
-          ? req.body.autoDowngradeEnabled
-          : undefined,
+        typeof autoDowngradeEnabled === 'boolean' ? autoDowngradeEnabled : undefined,
     });
     res.json({ finops });
   });
 
   app.post('/api/reliability/finops/runaway', (_req, res) => {
-    const finops = telemetryStore.simulateRunawayAgentLoop();
+    const finops = store.reliability.triggerRunawayAgentLoop();
     res.json({ finops });
   });
 
-  app.post('/api/reliability/finops/downgrade', (req, res) => {
-    const rawTier = String(req.body?.tier || 'tier2_local_zero_killswitch');
-    const tier =
-      rawTier === 'nominal' ||
-      rawTier === 'tier1_downgraded_mini' ||
-      rawTier === 'tier2_local_zero_killswitch'
-        ? rawTier
-        : 'tier2_local_zero_killswitch';
-    const finops = telemetryStore.applyFinOpsDowngrade(tier);
+  app.post('/api/reliability/finops/reset', (_req, res) => {
+    const finops = store.reliability.resetFinOpsKillSwitch();
     res.json({ finops });
   });
 
   app.post('/api/reliability/rca/generate', (_req, res) => {
-    const report = telemetryStore.generateRcaReport();
-    res.status(201).json({ report });
+    const report = store.generateRcaReport();
+    res.json({ report });
   });
 
-  // =========================================================================
-  // FRONTEND SERVING (Vite dev middleware in dev, dist/ in production)
-  // =========================================================================
-  const isProd = process.env.NODE_ENV === 'production';
-  const distDir = path.resolve(__dirname, 'dist');
+  // Prometheus PromQL alert rules viewer
+  app.get('/api/observability/promql-alerts', (_req, res) => {
+    const alertPath = path.resolve(__dirname, 'observability', 'prometheus-alerts.yml');
+    try {
+      const yaml = fs.readFileSync(alertPath, 'utf-8');
+      res.json({ path: 'observability/prometheus-alerts.yml', yaml });
+    } catch {
+      res.status(404).json({ error: 'prometheus-alerts.yml not found' });
+    }
+  });
 
-  if (!isProd || !fs.existsSync(path.join(distDir, 'index.html'))) {
+  // Workspace Settings
+  app.get('/api/settings', (_req, res) => {
+    res.json({ settings: store.settings });
+  });
+
+  app.patch('/api/settings', (req, res) => {
+    const updated = store.updateSettings(req.body || {});
+    res.json({ settings: updated });
+  });
+
+  return { app, store };
+}
+
+async function startServer() {
+  const { app } = createApiApp();
+  const PORT = Number(process.env.PORT) || 3000;
+
+  if (process.env.NODE_ENV !== 'production') {
     const vite = await createViteServer({
       server: { middlewareMode: true },
       appType: 'spa',
     });
     app.use(vite.middlewares);
   } else {
-    app.use(express.static(distDir));
+    const distPath = path.resolve(__dirname, 'dist');
+    app.use(express.static(distPath));
     app.get('*', (_req, res) => {
-      res.sendFile(path.join(distDir, 'index.html'));
+      res.sendFile(path.join(distPath, 'index.html'));
     });
   }
 
   app.listen(PORT, '0.0.0.0', () => {
     console.log(`[LLMScope] Server listening on http://localhost:${PORT}`);
-    console.log(`[LLMScope] Prometheus metrics exposed at http://localhost:${PORT}/metrics`);
+    console.log(`[LLMScope] Prometheus metrics available at http://localhost:${PORT}/metrics`);
   });
 }
 
-startServer();
+// Only start listening when executed directly as entrypoint (allows unit/integration tests to import createApiApp cleanly)
+const isDirectRun =
+  process.argv[1] &&
+  path.resolve(process.argv[1]) === path.resolve(fileURLToPath(import.meta.url));
+
+if (isDirectRun) {
+  startServer();
+}

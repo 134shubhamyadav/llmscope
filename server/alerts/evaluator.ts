@@ -1,11 +1,18 @@
-import type { AlertEvent, AlertRule, ProviderId, TelemetrySource } from '../../src/types/telemetry.ts';
+import crypto from 'node:crypto';
+import type {
+  AlertEvent,
+  AlertRule,
+  LLMRequestRecord,
+  ProviderConfig,
+  TelemetrySource,
+} from '../../src/types/telemetry.js';
 
-export function createDefaultAlertRules(): AlertRule[] {
-  const created = new Date(Date.now() - 86_400_000 * 3).toISOString();
+export function buildDefaultAlertRules(): AlertRule[] {
+  const now = new Date(Date.now() - 86_400_000).toISOString();
   return [
     {
-      id: 'rule-p95-latency',
-      name: 'High p95 Inference Latency',
+      id: 'rule_p95_latency',
+      name: 'High p95 Latency',
       metric: 'p95_latency_ms',
       condition: 'gt',
       threshold: 3000,
@@ -13,12 +20,12 @@ export function createDefaultAlertRules(): AlertRule[] {
       severity: 'critical',
       providerScope: 'all',
       enabled: true,
-      description: 'Fires when global p95 request latency exceeds 3,000 ms (3 seconds).',
-      createdAt: created,
+      description: 'Triggers when p95 inference latency exceeds 3000ms across recent requests.',
+      createdAt: now,
     },
     {
-      id: 'rule-error-rate',
-      name: 'API Error Rate Spike',
+      id: 'rule_error_rate',
+      name: 'Elevated API Error Rate',
       metric: 'error_rate_pct',
       condition: 'gt',
       threshold: 5,
@@ -26,38 +33,12 @@ export function createDefaultAlertRules(): AlertRule[] {
       severity: 'critical',
       providerScope: 'all',
       enabled: true,
-      description: 'Fires when failed request ratio crosses 5% in the active monitoring window.',
-      createdAt: created,
+      description: 'Triggers when error rate exceeds 5% across recent inference traffic.',
+      createdAt: now,
     },
     {
-      id: 'rule-daily-cost',
-      name: 'Daily Estimated Cost Threshold',
-      metric: 'daily_cost_inr',
-      condition: 'gt',
-      threshold: 500,
-      unit: 'INR',
-      severity: 'warning',
-      providerScope: 'all',
-      enabled: true,
-      description: 'Warns when estimated 24h AI inference spend exceeds ₹500 (illustrative pricing).',
-      createdAt: created,
-    },
-    {
-      id: 'rule-avg-latency',
-      name: 'Elevated Average Latency',
-      metric: 'avg_latency_ms',
-      condition: 'gt',
-      threshold: 2000,
-      unit: 'ms',
-      severity: 'warning',
-      providerScope: 'all',
-      enabled: true,
-      description: 'Warns when rolling mean latency rises above 2,000 ms.',
-      createdAt: created,
-    },
-    {
-      id: 'rule-token-spike',
-      name: 'Token Consumption Spike',
+      id: 'rule_token_spike',
+      name: 'Hourly Token Spike',
       metric: 'tokens_per_hour',
       condition: 'gt',
       threshold: 250000,
@@ -65,77 +46,125 @@ export function createDefaultAlertRules(): AlertRule[] {
       severity: 'warning',
       providerScope: 'all',
       enabled: true,
-      description: 'Detects sudden token bursts above 250,000 tokens in the rolling window.',
-      createdAt: created,
+      description: 'Triggers when rolling 1-hour token consumption exceeds 250,000 tokens.',
+      createdAt: now,
     },
     {
-      id: 'rule-provider-down',
-      name: 'Provider Timeout / Unavailable',
+      id: 'rule_daily_cost',
+      name: 'Daily Cost Cap Exceeded',
+      metric: 'daily_cost_inr',
+      condition: 'gt',
+      threshold: 2500,
+      unit: 'INR',
+      severity: 'warning',
+      providerScope: 'all',
+      enabled: true,
+      description: 'Triggers when estimated daily LLM spend exceeds ₹2,500.',
+      createdAt: now,
+    },
+    {
+      id: 'rule_guardrail_violations',
+      name: 'Guardrail Violation Rate',
+      metric: 'guardrail_violation_rate_pct',
+      condition: 'gt',
+      threshold: 10,
+      unit: '%',
+      severity: 'warning',
+      providerScope: 'all',
+      enabled: true,
+      description: 'Triggers when more than 10% of recent responses trigger PII or safety guardrails.',
+      createdAt: now,
+    },
+    {
+      id: 'rule_provider_down',
+      name: 'Provider Unavailable / Timeout Outage',
       metric: 'provider_unavailable',
       condition: 'gt',
       threshold: 0,
       unit: 'incidents',
       severity: 'critical',
-      providerScope: 'anthropic',
+      providerScope: 'all',
       enabled: true,
-      description: 'Fires when repeated upstream 504 timeouts indicate provider degradation.',
-      createdAt: created,
+      description: 'Triggers when an enabled provider experiences timeout outages or is unreachable.',
+      createdAt: now,
     },
   ];
 }
 
-export interface AlertEvaluationSnapshot {
-  avgLatencyMs: number;
-  p95LatencyMs: number;
-  errorRatePct: number;
-  totalTokens: number;
-  dailyCostInr: number;
-  providerUnavailableCount: number;
-  affectedProvider: ProviderId | 'all';
+function percentile(values: number[], p: number): number {
+  if (values.length === 0) return 0;
+  const sorted = [...values].sort((a, b) => a - b);
+  const idx = Math.min(sorted.length - 1, Math.ceil((p / 100) * sorted.length) - 1);
+  return sorted[Math.max(0, idx)];
 }
 
-export function evaluateAlertRules(
-  rules: AlertRule[],
-  snapshot: AlertEvaluationSnapshot,
-  existingEvents: AlertEvent[],
-  source: TelemetrySource
-): AlertEvent[] {
+export function evaluateAlertRules(params: {
+  rules: AlertRule[];
+  existingEvents: AlertEvent[];
+  requests: LLMRequestRecord[];
+  providers: ProviderConfig[];
+  incidentActive: boolean;
+  source: TelemetrySource;
+}): { events: AlertEvent[]; newlyTriggered: AlertEvent[]; newlyResolved: AlertEvent[] } {
+  const { rules, existingEvents, requests, providers, incidentActive, source } = params;
+  const nowIso = new Date().toISOString();
+  const oneHourAgo = Date.now() - 3_600_000;
+  const oneDayAgo = Date.now() - 86_400_000;
+
   const updatedEvents = existingEvents.map((e) => ({ ...e }));
-  const now = new Date().toISOString();
+  const newlyTriggered: AlertEvent[] = [];
+  const newlyResolved: AlertEvent[] = [];
 
   for (const rule of rules) {
-    if (!rule.enabled) continue;
+    const scoped =
+      rule.providerScope === 'all'
+        ? requests
+        : requests.filter((r) => r.provider === rule.providerScope);
+
+    const recentWindow = scoped.slice(0, 60);
+    const lastHour = scoped.filter((r) => new Date(r.timestamp).getTime() >= oneHourAgo);
+    const lastDay = scoped.filter((r) => new Date(r.timestamp).getTime() >= oneDayAgo);
 
     let observed = 0;
-    switch (rule.metric) {
-      case 'avg_latency_ms':
-        observed = Math.round(snapshot.avgLatencyMs);
-        break;
-      case 'p95_latency_ms':
-        observed = Math.round(snapshot.p95LatencyMs);
-        break;
-      case 'error_rate_pct':
-        observed = Math.round(snapshot.errorRatePct * 100) / 100;
-        break;
-      case 'tokens_per_hour':
-        observed = Math.round(snapshot.totalTokens);
-        break;
-      case 'daily_cost_inr':
-        observed = Math.round(snapshot.dailyCostInr * 100) / 100;
-        break;
-      case 'provider_unavailable':
-        observed = snapshot.providerUnavailableCount;
-        break;
+    if (rule.metric === 'avg_latency_ms') {
+      observed =
+        recentWindow.length > 0
+          ? Math.round(recentWindow.reduce((s, r) => s + r.latencyMs, 0) / recentWindow.length)
+          : 0;
+    } else if (rule.metric === 'p95_latency_ms') {
+      observed = Math.round(percentile(recentWindow.map((r) => r.latencyMs), 95));
+    } else if (rule.metric === 'error_rate_pct') {
+      const errs = recentWindow.filter((r) => r.status === 'error').length;
+      observed = recentWindow.length > 0 ? Math.round((errs / recentWindow.length) * 1000) / 10 : 0;
+    } else if (rule.metric === 'tokens_per_hour') {
+      observed = lastHour.reduce((s, r) => s + r.totalTokens, 0);
+    } else if (rule.metric === 'daily_cost_inr') {
+      observed = Math.round(lastDay.reduce((s, r) => s + r.estimatedCostInr, 0) * 100) / 100;
+    } else if (rule.metric === 'guardrail_violation_rate_pct') {
+      const flagged = recentWindow.filter((r) => r.guardrail?.status === 'flagged').length;
+      observed =
+        recentWindow.length > 0 ? Math.round((flagged / recentWindow.length) * 1000) / 10 : 0;
+    } else if (rule.metric === 'provider_unavailable') {
+      const unreachable = providers.filter(
+        (p) =>
+          p.enabled &&
+          (rule.providerScope === 'all' || p.id === rule.providerScope) &&
+          (p.connectionStatus === 'unreachable' || p.connectionStatus === 'error')
+      ).length;
+      const recentTimeoutErrors = recentWindow
+        .slice(0, 12)
+        .filter((r) => r.httpStatus === 504 || r.errorType === 'provider_timeout').length;
+      observed = unreachable + (incidentActive || recentTimeoutErrors >= 3 ? 1 : 0);
     }
 
-    const breached = observed > rule.threshold;
+    const breached = rule.enabled && observed > rule.threshold;
     const activeEvent = updatedEvents.find(
-      (ev) => ev.ruleId === rule.id && ev.status === 'firing'
+      (e) => e.ruleId === rule.id && e.status === 'firing'
     );
 
     if (breached && !activeEvent) {
-      updatedEvents.unshift({
-        id: `alt_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`,
+      const ev: AlertEvent = {
+        id: `alt_${crypto.randomBytes(5).toString('hex')}`,
         ruleId: rule.id,
         ruleName: rule.name,
         severity: rule.severity,
@@ -144,17 +173,28 @@ export function evaluateAlertRules(
         observedValue: observed,
         threshold: rule.threshold,
         unit: rule.unit,
-        provider: rule.providerScope === 'all' ? snapshot.affectedProvider : rule.providerScope,
-        message: `${rule.name}: observed ${observed} ${rule.unit} exceeded threshold of ${rule.threshold} ${rule.unit}.`,
-        triggeredAt: now,
+        provider: rule.providerScope,
+        message: `${rule.name}: observed ${observed} ${rule.unit} exceeded threshold ${rule.threshold} ${rule.unit}`,
+        triggeredAt: nowIso,
         resolvedAt: null,
         source,
-      });
+      };
+      updatedEvents.unshift(ev);
+      newlyTriggered.push(ev);
+    } else if (breached && activeEvent) {
+      // Update observed metric on existing active alert without duplicating events
+      activeEvent.observedValue = observed;
+      activeEvent.message = `${rule.name}: observed ${observed} ${rule.unit} exceeded threshold ${rule.threshold} ${rule.unit}`;
     } else if (!breached && activeEvent) {
       activeEvent.status = 'resolved';
-      activeEvent.resolvedAt = now;
+      activeEvent.resolvedAt = nowIso;
+      newlyResolved.push(activeEvent);
     }
   }
 
-  return updatedEvents.slice(0, 60);
+  return {
+    events: updatedEvents.slice(0, 100),
+    newlyTriggered,
+    newlyResolved,
+  };
 }

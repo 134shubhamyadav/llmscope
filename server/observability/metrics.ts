@@ -1,330 +1,357 @@
-import { Counter, Gauge, Histogram, Registry, collectDefaultMetrics } from 'prom-client';
-import type { Environment, ProviderId, TelemetrySource } from '../../src/types/telemetry.ts';
+import client from 'prom-client';
+import type { LLMRequestRecord, ProviderId } from '../../src/types/telemetry.js';
 
 /**
- * Prometheus Metrics Instrumentation for LLMScope.
- *
- * Cardinality discipline:
- * Labels are strictly bounded (provider, model, status, environment, mode, error_type, currency).
- * High-cardinality identifiers (request_id, trace_id, user_id) are NEVER placed in Prometheus labels;
- * they belong in distributed traces and structured Loki logs.
+ * Prometheus Metrics Registry for LLMScope
+ * Strictly enforces LOW-CARDINALITY labels only:
+ * (provider, model, environment, status, error_type, reason, check_type, from_provider, to_provider).
+ * Never attaches request_id, trace_id, user_id, prompt text, or API keys as labels.
  */
-
-export const metricsRegistry = new Registry();
+export const metricsRegistry = new client.Registry();
 
 metricsRegistry.setDefaultLabels({
-  service: process.env.OTEL_SERVICE_NAME || 'llmscope-backend',
+  service: 'llmscope-backend',
 });
 
-collectDefaultMetrics({
+client.collectDefaultMetrics({
   register: metricsRegistry,
-  prefix: 'llmscope_node_',
+  prefix: 'llmscope_nodejs_',
 });
 
-export const llmRequestsTotal = new Counter({
+export const llmRequestsTotal = new client.Counter({
   name: 'llm_requests_total',
   help: 'Total number of LLM inference requests processed by LLMScope',
-  labelNames: ['provider', 'model', 'status', 'environment', 'mode'] as const,
+  labelNames: ['provider', 'model', 'environment', 'status'] as const,
   registers: [metricsRegistry],
 });
 
-export const llmRequestDurationSeconds = new Histogram({
+export const llmRequestDurationSeconds = new client.Histogram({
   name: 'llm_request_duration_seconds',
-  help: 'Histogram of LLM request end-to-end latency in seconds',
-  labelNames: ['provider', 'model', 'environment', 'mode'] as const,
-  buckets: [0.1, 0.25, 0.5, 0.75, 1.0, 1.5, 2.0, 3.0, 5.0, 8.0, 12.0],
+  help: 'End-to-end latency of LLM inference requests in seconds',
+  labelNames: ['provider', 'model', 'environment'] as const,
+  buckets: [0.1, 0.25, 0.5, 0.75, 1.0, 1.5, 2.5, 4.0, 6.0, 10.0, 20.0],
   registers: [metricsRegistry],
 });
 
-export const llmInputTokensTotal = new Counter({
-  name: 'llm_input_tokens_total',
-  help: 'Cumulative input tokens sent to LLM providers',
-  labelNames: ['provider', 'model', 'environment', 'mode'] as const,
+export const llmTokensTotal = new client.Counter({
+  name: 'llm_tokens_total',
+  help: 'Total input and output tokens consumed by LLM models',
+  labelNames: ['provider', 'model', 'type'] as const,
   registers: [metricsRegistry],
 });
 
-export const llmOutputTokensTotal = new Counter({
-  name: 'llm_output_tokens_total',
-  help: 'Cumulative output tokens received from LLM providers',
-  labelNames: ['provider', 'model', 'environment', 'mode'] as const,
+export const llmEstimatedCostUsdTotal = new client.Counter({
+  name: 'llm_estimated_cost_usd_total',
+  help: 'Cumulative estimated LLM inference cost in USD (based on configurable pricing)',
+  labelNames: ['provider', 'model'] as const,
   registers: [metricsRegistry],
 });
 
-export const llmEstimatedCostTotal = new Counter({
-  name: 'llm_estimated_cost_total',
-  help: 'Cumulative estimated inference cost across LLM models (illustrative unless verified)',
-  labelNames: ['provider', 'model', 'currency', 'environment', 'mode'] as const,
+export const llmErrorsTotal = new client.Counter({
+  name: 'llm_errors_total',
+  help: 'Total failed LLM API requests by normalized error classification',
+  labelNames: ['provider', 'model', 'error_type'] as const,
   registers: [metricsRegistry],
 });
 
-export const llmRequestErrorsTotal = new Counter({
-  name: 'llm_request_errors_total',
-  help: 'Total failed LLM requests categorized by low-cardinality error_type',
-  labelNames: ['provider', 'model', 'error_type', 'environment', 'mode'] as const,
+export const llmRequestRetriesTotal = new client.Counter({
+  name: 'llm_request_retries_total',
+  help: 'Total automatic retry attempts executed for transient upstream provider errors',
+  labelNames: ['provider', 'model', 'reason'] as const,
   registers: [metricsRegistry],
 });
 
-export const llmTimeToFirstTokenSeconds = new Histogram({
+export const llmRateLimitsTotal = new client.Counter({
+  name: 'llm_rate_limits_total',
+  help: 'Total HTTP 429 rate-limit responses observed from upstream providers',
+  labelNames: ['provider', 'model'] as const,
+  registers: [metricsRegistry],
+});
+
+export const llmTimeoutsTotal = new client.Counter({
+  name: 'llm_timeouts_total',
+  help: 'Total upstream provider timeout errors (HTTP 408/504 or AbortTimeout)',
+  labelNames: ['provider', 'model'] as const,
+  registers: [metricsRegistry],
+});
+
+export const llmActiveAlertsGauge = new client.Gauge({
+  name: 'llm_active_alerts',
+  help: 'Number of currently firing LLMScope alert rules',
+  registers: [metricsRegistry],
+});
+
+export const llmProviderHealthGauge = new client.Gauge({
+  name: 'llm_provider_health',
+  help: 'Provider health indicator (1 = connected/demo, 0.5 = degraded, 0 = error/unreachable/unconfigured)',
+  labelNames: ['provider'] as const,
+  registers: [metricsRegistry],
+});
+
+export const llmTtftSeconds = new client.Histogram({
   name: 'llm_time_to_first_token_seconds',
-  help: 'Time to first token (TTFT) for streaming LLM responses in seconds',
-  labelNames: ['provider', 'model', 'environment', 'mode'] as const,
-  buckets: [0.05, 0.1, 0.2, 0.35, 0.5, 0.75, 1.0, 1.5, 2.5, 5.0],
+  help: 'Time to First Token (TTFT) for LLM streaming & gateway inference in seconds',
+  labelNames: ['provider', 'model'] as const,
+  buckets: [0.05, 0.1, 0.25, 0.5, 0.8, 1.2, 2.0, 4.0, 8.0],
   registers: [metricsRegistry],
 });
 
-export const llmOutputTokensPerSecond = new Histogram({
-  name: 'llm_output_tokens_per_second',
-  help: 'Token generation throughput (output tokens per second) per model',
-  labelNames: ['provider', 'model', 'environment', 'mode'] as const,
-  buckets: [10, 25, 40, 60, 80, 100, 140, 200],
+export const llmTokensPerSecondHistogram = new client.Histogram({
+  name: 'llm_tokens_per_second',
+  help: 'Observed output token generation speed (tokens/sec)',
+  labelNames: ['provider', 'model'] as const,
+  buckets: [10, 25, 45, 70, 100, 150, 250, 400],
   registers: [metricsRegistry],
 });
 
-export const llmGuardrailTriggersTotal = new Counter({
-  name: 'llm_guardrail_triggers_total',
-  help: 'Total AI guardrail checks evaluated by outcome and flag category',
-  labelNames: ['provider', 'model', 'check_type', 'outcome', 'environment', 'mode'] as const,
+export const llmGuardrailViolationsTotal = new client.Counter({
+  name: 'llm_guardrail_violations_total',
+  help: 'Total LLM safety, PII, hallucination, or prompt-injection guardrail violations caught',
+  labelNames: ['provider', 'model', 'check_type'] as const,
   registers: [metricsRegistry],
 });
 
-export const llmWastedTokensTotal = new Counter({
+export const llmFailoverReroutesTotal = new client.Counter({
+  name: 'llm_failover_reroutes_total',
+  help: 'Total requests automatically rerouted by the LLMScope circuit-breaker failover policy',
+  labelNames: ['from_provider', 'to_provider'] as const,
+  registers: [metricsRegistry],
+});
+
+export const llmWastedTokensTotal = new client.Counter({
   name: 'llm_wasted_tokens_total',
-  help: 'Input tokens consumed on failed or timed-out LLM requests',
-  labelNames: ['provider', 'model', 'environment', 'mode'] as const,
+  help: 'Total tokens consumed by failed, timed-out, or guardrail-rejected requests',
+  labelNames: ['provider', 'model'] as const,
   registers: [metricsRegistry],
 });
 
-export const llmFailoverEventsTotal = new Counter({
-  name: 'llm_failover_events_total',
-  help: 'Total automatic circuit-breaker failover reroutes between LLM providers',
-  labelNames: ['from_provider', 'to_provider', 'to_model', 'environment', 'mode'] as const,
+export const llmBudgetUtilizationRatio = new client.Gauge({
+  name: 'llm_budget_utilization_ratio',
+  help: 'Current hourly FinOps budget utilization ratio (0.0 to 2.0+)',
   registers: [metricsRegistry],
 });
 
-export const llmPromptVersionOutcomesTotal = new Counter({
-  name: 'llm_prompt_version_outcomes_total',
-  help: 'HTTP 200 semantic/schema validation outcomes per prompt version (detects silent drift)',
-  labelNames: ['prompt_version', 'outcome', 'environment'] as const,
+/**
+ * Track 4 Bounded-Cardinality Metrics:
+ * Only allowed labels: provider, model, prompt_version (v1|v2), reason, status, collection, tool_name.
+ * NEVER attach user_id, session_id, prompt, trace_id, or request_id as metric labels.
+ */
+export const llmEstimatedCostInrTotal = new client.Counter({
+  name: 'llm_estimated_cost_inr_total',
+  help: 'Cumulative estimated LLM inference cost in INR (paired with USD for FinOps tracking)',
+  labelNames: ['provider', 'model', 'prompt_version'] as const,
   registers: [metricsRegistry],
 });
 
-export const llmPromptSchemaValidityRatio = new Gauge({
-  name: 'llm_prompt_schema_validity_ratio',
-  help: 'Current JSON schema validity ratio (0-1) per prompt version',
-  labelNames: ['prompt_version'] as const,
+export const llmSilentFailuresTotal = new client.Counter({
+  name: 'llm_silent_failures_total',
+  help: 'Total HTTP 200 responses failing semantic, JSON schema, or guardrail quality checks',
+  labelNames: ['provider', 'model', 'prompt_version', 'reason'] as const,
   registers: [metricsRegistry],
 });
 
-export const llmCostPerValidResponseInr = new Gauge({
-  name: 'llm_cost_per_valid_response_inr',
-  help: 'Estimated cost in INR per valid schema-compliant response by prompt version',
-  labelNames: ['prompt_version'] as const,
+export const llmPromptSchemaValidTotal = new client.Counter({
+  name: 'llm_prompt_schema_valid_total',
+  help: 'Count of responses evaluated for schema validity grouped by prompt_version (v1 vs v2)',
+  labelNames: ['prompt_version', 'status'] as const,
   registers: [metricsRegistry],
 });
 
-export const llmFinopsPolicyActionsTotal = new Counter({
-  name: 'llm_finops_policy_actions_total',
-  help: 'Automatic FinOps kill-switch and model downgrade actions triggered by budget or runaway loops',
-  labelNames: ['action', 'from_model', 'to_model', 'reason'] as const,
+export const ragRetrievalScore = new client.Histogram({
+  name: 'rag_retrieval_score',
+  help: 'Top-k similarity score distribution for RAG retrieval spans',
+  labelNames: ['collection'] as const,
+  buckets: [0.1, 0.25, 0.4, 0.5, 0.65, 0.8, 0.9, 1.0],
   registers: [metricsRegistry],
 });
 
-export const llmFinopsHourlyBurnInr = new Gauge({
-  name: 'llm_finops_hourly_burn_inr',
-  help: 'Current estimated hourly LLM spend burn rate in INR',
+export const ragEmptyRetrievalsTotal = new client.Counter({
+  name: 'rag_empty_retrievals_total',
+  help: 'Total RAG queries returning zero usable context documents',
+  labelNames: ['collection'] as const,
   registers: [metricsRegistry],
 });
 
-export const llmFinopsBudgetCapInr = new Gauge({
-  name: 'llm_finops_budget_cap_inr',
-  help: 'Configured hourly FinOps budget cap in INR before automatic downgrade',
+export const mcpToolCallsTotal = new client.Counter({
+  name: 'mcp_tool_calls_total',
+  help: 'Total outbound MCP HTTP tool calls executed by AI agents',
+  labelNames: ['tool_name', 'status'] as const,
   registers: [metricsRegistry],
 });
 
-export const llmFinopsPreventedSpendInrTotal = new Counter({
-  name: 'llm_finops_prevented_spend_inr_total',
-  help: 'Cumulative estimated INR saved by automatic FinOps model downgrades and local Ollama rerouting',
+export const mcpToolRetriesTotal = new client.Counter({
+  name: 'mcp_tool_retries_total',
+  help: 'Total outbound MCP HTTP tool call retry attempts',
+  labelNames: ['tool_name', 'reason'] as const,
   registers: [metricsRegistry],
 });
 
-export const pipelineCounters = {
-  prometheusObservations: 0,
-  otelSpansEmitted: 0,
-  guardrailsEvaluated: 0,
-  guardrailsFlagged: 0,
-  logsRedacted: 0,
-  failoverReroutes: 0,
-};
-
-export interface RecordMetricInput {
-  provider: ProviderId;
-  model: string;
-  status: 'success' | 'error';
-  environment: Environment;
-  mode: TelemetrySource;
-  latencyMs: number;
-  ttftMs?: number;
-  tokensPerSec?: number;
-  inputTokens: number;
-  outputTokens: number;
-  estimatedCostUsd: number;
-  estimatedCostInr: number;
-  errorType?: string | null;
-  guardrailStatus?: 'pass' | 'flagged';
-  guardrailFlags?: string[];
-  failoverFrom?: ProviderId | null;
+export interface Track4TelemetryInput {
+  promptVersion?: 'v1' | 'v2';
+  ragCollection?: string;
+  ragTopScore?: number;
+  ragEmpty?: boolean;
+  mcpToolName?: string;
+  mcpStatus?: 'ok' | 'error';
+  mcpRetries?: number;
+  mcpRetryReason?: string;
 }
 
-export function recordRequestMetrics(input: RecordMetricInput): void {
-  const baseLabels = {
-    provider: input.provider,
-    model: input.model,
-    environment: input.environment,
-    mode: input.mode,
-  };
+export function recordRequestMetrics(req: LLMRequestRecord): void {
+  llmRequestsTotal.inc({
+    provider: req.provider,
+    model: req.model,
+    environment: req.environment,
+    status: req.status,
+  });
 
-  llmRequestsTotal.inc({ ...baseLabels, status: input.status }, 1);
-  llmRequestDurationSeconds.observe(baseLabels, Math.max(0.001, input.latencyMs / 1000));
-  pipelineCounters.prometheusObservations += 2;
+  llmRequestDurationSeconds.observe(
+    {
+      provider: req.provider,
+      model: req.model,
+      environment: req.environment,
+    },
+    req.latencyMs / 1000
+  );
 
-  if (typeof input.ttftMs === 'number' && input.ttftMs > 0) {
-    llmTimeToFirstTokenSeconds.observe(baseLabels, input.ttftMs / 1000);
-    pipelineCounters.prometheusObservations += 1;
-  }
-
-  if (typeof input.tokensPerSec === 'number' && input.tokensPerSec > 0 && input.status === 'success') {
-    llmOutputTokensPerSecond.observe(baseLabels, input.tokensPerSec);
-    pipelineCounters.prometheusObservations += 1;
-  }
-
-  if (input.inputTokens > 0) {
-    llmInputTokensTotal.inc(baseLabels, input.inputTokens);
-  }
-  if (input.outputTokens > 0) {
-    llmOutputTokensTotal.inc(baseLabels, input.outputTokens);
-  }
-  if (input.estimatedCostUsd > 0) {
-    llmEstimatedCostTotal.inc({ ...baseLabels, currency: 'USD' }, input.estimatedCostUsd);
-  }
-  if (input.estimatedCostInr > 0) {
-    llmEstimatedCostTotal.inc({ ...baseLabels, currency: 'INR' }, input.estimatedCostInr);
-  }
-  if (input.status === 'error') {
-    llmRequestErrorsTotal.inc(
-      { ...baseLabels, error_type: input.errorType || 'unknown_error' },
-      1
+  if (req.timing.providerTtftMs > 0) {
+    llmTtftSeconds.observe(
+      { provider: req.provider, model: req.model },
+      req.timing.providerTtftMs / 1000
     );
-    if (input.inputTokens > 0) {
-      llmWastedTokensTotal.inc(baseLabels, input.inputTokens);
+  }
+
+  if (req.tokensPerSec > 0) {
+    llmTokensPerSecondHistogram.observe(
+      { provider: req.provider, model: req.model },
+      req.tokensPerSec
+    );
+  }
+
+  if (req.inputTokens > 0) {
+    llmTokensTotal.inc(
+      { provider: req.provider, model: req.model, type: 'input' },
+      req.inputTokens
+    );
+  }
+  if (req.outputTokens > 0) {
+    llmTokensTotal.inc(
+      { provider: req.provider, model: req.model, type: 'output' },
+      req.outputTokens
+    );
+  }
+  if (req.estimatedCostUsd > 0) {
+    llmEstimatedCostUsdTotal.inc(
+      { provider: req.provider, model: req.model },
+      req.estimatedCostUsd
+    );
+  }
+  if (req.retryCount > 0) {
+    llmRequestRetriesTotal.inc(
+      {
+        provider: req.provider,
+        model: req.model,
+        reason: req.errorType || 'transient_retry',
+      },
+      req.retryCount
+    );
+  }
+  if (req.status === 'error') {
+    const errType = req.errorType || 'unknown_error';
+    llmErrorsTotal.inc({
+      provider: req.provider,
+      model: req.model,
+      error_type: errType,
+    });
+    if (errType === 'rate_limit' || req.httpStatus === 429) {
+      llmRateLimitsTotal.inc({ provider: req.provider, model: req.model });
+    }
+    if (errType === 'provider_timeout' || req.httpStatus === 504 || req.httpStatus === 408) {
+      llmTimeoutsTotal.inc({ provider: req.provider, model: req.model });
+    }
+    if (req.totalTokens > 0) {
+      llmWastedTokensTotal.inc({ provider: req.provider, model: req.model }, req.totalTokens);
     }
   }
+  if (req.guardrail.status === 'flagged') {
+    for (const flag of req.guardrail.flags) {
+      llmGuardrailViolationsTotal.inc({
+        provider: req.provider,
+        model: req.model,
+        check_type: flag,
+      });
+    }
+    if (req.status === 'success' && req.totalTokens > 0) {
+      llmWastedTokensTotal.inc({ provider: req.provider, model: req.model }, req.totalTokens);
+    }
+  }
+  if (req.failoverFrom) {
+    llmFailoverReroutesTotal.inc({
+      from_provider: req.failoverFrom,
+      to_provider: req.provider,
+    });
+  }
 
-  if (input.guardrailStatus) {
-    pipelineCounters.guardrailsEvaluated += 1;
-    if (input.guardrailStatus === 'flagged') {
-      pipelineCounters.guardrailsFlagged += 1;
-      for (const flag of input.guardrailFlags || ['flagged']) {
-        llmGuardrailTriggersTotal.inc(
-          { ...baseLabels, check_type: flag, outcome: 'flagged' },
-          1
-        );
-      }
-    } else {
-      llmGuardrailTriggersTotal.inc(
-        { ...baseLabels, check_type: 'all_checks', outcome: 'pass' },
-        1
+  // Track 4: emit INR cost + v1/v2 schema validity + silent HTTP 200 failures
+  const promptVersion: 'v1' | 'v2' = req.model.includes('canary') ? 'v2' : 'v1';
+  if (req.estimatedCostInr > 0) {
+    llmEstimatedCostInrTotal.inc(
+      { provider: req.provider, model: req.model, prompt_version: promptVersion },
+      req.estimatedCostInr
+    );
+  }
+  if (req.httpStatus === 200) {
+    const isSilentFailure =
+      req.guardrail.status === 'flagged' ||
+      req.errorType === 'malformed_response';
+    llmPromptSchemaValidTotal.inc({
+      prompt_version: promptVersion,
+      status: isSilentFailure ? 'invalid' : 'valid',
+    });
+    if (isSilentFailure) {
+      llmSilentFailuresTotal.inc({
+        provider: req.provider,
+        model: req.model,
+        prompt_version: promptVersion,
+        reason: req.guardrail.flags[0] || req.errorType || 'semantic_failure',
+      });
+    }
+  }
+}
+
+export function recordTrack4Signals(input: Track4TelemetryInput): void {
+  if (typeof input.ragTopScore === 'number') {
+    const collection = input.ragCollection || 'support_kb';
+    ragRetrievalScore.observe({ collection }, Math.max(0, Math.min(1, input.ragTopScore)));
+    if (input.ragEmpty) {
+      ragEmptyRetrievalsTotal.inc({ collection });
+    }
+  }
+  if (input.mcpToolName) {
+    mcpToolCallsTotal.inc({
+      tool_name: input.mcpToolName,
+      status: input.mcpStatus || 'ok',
+    });
+    if (input.mcpRetries && input.mcpRetries > 0) {
+      mcpToolRetriesTotal.inc(
+        {
+          tool_name: input.mcpToolName,
+          reason: input.mcpRetryReason || 'transient_error',
+        },
+        input.mcpRetries
       );
     }
   }
-
-  if (input.failoverFrom) {
-    pipelineCounters.failoverReroutes += 1;
-    llmFailoverEventsTotal.inc(
-      {
-        from_provider: input.failoverFrom,
-        to_provider: input.provider,
-        to_model: input.model,
-        environment: input.environment,
-        mode: input.mode,
-      },
-      1
-    );
-  }
 }
 
-export function recordCanaryMetrics(params: {
-  stableValidity: number;
-  canaryValidity: number;
-  stableCpvrInr: number;
-  canaryCpvrInr: number;
-  promptVersion?: 'v1.2-stable' | 'v1.3-canary';
-  outcome?: 'valid' | 'schema_invalid' | 'verbosity_bloat' | 'refusal';
-  environment?: Environment;
-}): void {
-  llmPromptSchemaValidityRatio.set({ prompt_version: 'v1.2-stable' }, params.stableValidity);
-  llmPromptSchemaValidityRatio.set({ prompt_version: 'v1.3-canary' }, params.canaryValidity);
-  llmCostPerValidResponseInr.set({ prompt_version: 'v1.2-stable' }, params.stableCpvrInr);
-  llmCostPerValidResponseInr.set({ prompt_version: 'v1.3-canary' }, params.canaryCpvrInr);
-  if (params.promptVersion && params.outcome) {
-    llmPromptVersionOutcomesTotal.inc(
-      {
-        prompt_version: params.promptVersion,
-        outcome: params.outcome,
-        environment: params.environment || 'production',
-      },
-      1
-    );
-    pipelineCounters.prometheusObservations += 1;
-  }
+export function setProviderHealthMetric(provider: ProviderId, value: number): void {
+  llmProviderHealthGauge.set({ provider }, value);
 }
 
-export function recordFinopsMetrics(params: {
-  hourlyBurnInr: number;
-  budgetCapInr: number;
-  action?: string;
-  fromModel?: string;
-  toModel?: string;
-  reason?: string;
-  savedInr?: number;
-}): void {
-  llmFinopsHourlyBurnInr.set(params.hourlyBurnInr);
-  llmFinopsBudgetCapInr.set(params.budgetCapInr);
-  if (params.action && params.fromModel && params.toModel && params.reason) {
-    llmFinopsPolicyActionsTotal.inc(
-      {
-        action: params.action,
-        from_model: params.fromModel,
-        to_model: params.toModel,
-        reason: params.reason,
-      },
-      1
-    );
-    pipelineCounters.prometheusObservations += 1;
-  }
-  if (params.savedInr && params.savedInr > 0) {
-    llmFinopsPreventedSpendInrTotal.inc(params.savedInr);
-  }
+export function setBudgetUtilizationMetric(ratio: number): void {
+  llmBudgetUtilizationRatio.set(Math.max(0, Math.round(ratio * 1000) / 1000));
 }
 
-export function resetCustomMetrics(): void {
-  llmRequestsTotal.reset();
-  llmRequestDurationSeconds.reset();
-  llmInputTokensTotal.reset();
-  llmOutputTokensTotal.reset();
-  llmEstimatedCostTotal.reset();
-  llmRequestErrorsTotal.reset();
-  llmTimeToFirstTokenSeconds.reset();
-  llmOutputTokensPerSecond.reset();
-  llmGuardrailTriggersTotal.reset();
-  llmWastedTokensTotal.reset();
-  llmFailoverEventsTotal.reset();
-  llmPromptVersionOutcomesTotal.reset();
-  llmFinopsPolicyActionsTotal.reset();
-  llmFinopsPreventedSpendInrTotal.reset();
-  pipelineCounters.prometheusObservations = 0;
-  pipelineCounters.otelSpansEmitted = 0;
-  pipelineCounters.guardrailsEvaluated = 0;
-  pipelineCounters.guardrailsFlagged = 0;
-  pipelineCounters.logsRedacted = 0;
-  pipelineCounters.failoverReroutes = 0;
+export async function renderPrometheusMetrics(): Promise<string> {
+  return metricsRegistry.metrics();
 }

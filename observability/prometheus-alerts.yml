@@ -19,11 +19,11 @@ groups:
           severity: warning
           domain: ai-observability
         annotations:
-          summary: "Elevated Time-to-First-Token (TTFT) on {{ $labels.model }}"
+          summary: "Elevated Time-to-First-Token (TTFT) on {{ $labels.provider }}/{{ $labels.model }}"
           description: "Streaming TTFT p95 exceeded 1.2s, degrading interactive UX."
 
       - alert: LLMHighErrorRate
-        expr: (sum by (provider) (rate(llm_request_errors_total[5m])) / clamp_min(sum by (provider) (rate(llm_requests_total[5m])), 0.001)) > 0.05
+        expr: (sum by (provider) (rate(llm_errors_total[5m])) / clamp_min(sum by (provider) (rate(llm_requests_total[5m])), 0.001)) > 0.05
         for: 1m
         labels:
           severity: critical
@@ -32,24 +32,54 @@ groups:
           summary: "LLM API error rate > 5% on {{ $labels.provider }}"
           description: "Error ratio reached {{ $value | humanizePercentage }} over the last 5 minutes."
 
+      - alert: LLMUpstreamRateLimitSpike
+        expr: sum by (provider, model) (increase(llm_rate_limits_total[10m])) > 5
+        for: 1m
+        labels:
+          severity: warning
+          domain: provider-reliability
+        annotations:
+          summary: "HTTP 429 rate limits spiking on {{ $labels.provider }}/{{ $labels.model }}"
+          description: "Observed {{ $value }} rate-limit responses over the last 10 minutes."
+
+      - alert: LLMUpstreamTimeoutBurst
+        expr: sum by (provider, model) (increase(llm_timeouts_total[5m])) >= 3
+        for: 30s
+        labels:
+          severity: critical
+          domain: provider-reliability
+        annotations:
+          summary: "Upstream timeout burst on {{ $labels.provider }}/{{ $labels.model }}"
+          description: "Detected {{ $value }} timeout errors in 5 minutes; consider circuit-breaker failover."
+
+      - alert: LLMRetryStorm
+        expr: sum by (provider, model) (increase(llm_request_retries_total[10m])) > 10
+        for: 1m
+        labels:
+          severity: warning
+          domain: provider-reliability
+        annotations:
+          summary: "Elevated automatic retries on {{ $labels.provider }}/{{ $labels.model }}"
+          description: "Automatic retry count reached {{ $value }} in 10 minutes."
+
       - alert: LLMGuardrailViolationSpike
-        expr: sum by (provider, model, check_type) (increase(llm_guardrail_triggers_total{outcome="flagged"}[15m])) > 5
+        expr: sum by (provider, model, check_type) (increase(llm_guardrail_violations_total[15m])) > 5
         for: 1m
         labels:
           severity: warning
           domain: ai-safety
         annotations:
-          summary: "Guardrail flags spiking ({{ $labels.check_type }}) on {{ $labels.model }}"
+          summary: "Guardrail violations spiking ({{ $labels.check_type }}) on {{ $labels.model }}"
           description: "More than 5 guardrail violations detected in 15 minutes."
 
       - alert: LLMProviderCircuitBreakerOpen
-        expr: sum by (from_provider, to_provider, to_model) (increase(llm_failover_events_total[5m])) > 0
+        expr: sum by (from_provider, to_provider) (increase(llm_failover_reroutes_total[5m])) > 0
         for: 0m
         labels:
           severity: info
           domain: resilience
         annotations:
-          summary: "Auto-Failover active: {{ $labels.from_provider }} -> {{ $labels.to_provider }}/{{ $labels.to_model }}"
+          summary: "Auto-Failover active: {{ $labels.from_provider }} -> {{ $labels.to_provider }}"
           description: "Circuit breaker rerouted {{ $value }} requests away from degraded provider."
 
       - alert: LLMWastedTokensBudgetAlert
@@ -60,35 +90,62 @@ groups:
           domain: finops
         annotations:
           summary: "High token waste on failed calls for {{ $labels.provider }}"
-          description: "Over 25,000 input tokens were billed on failed/timed-out requests in the last hour."
-
-      - alert: LLMSilentSchemaDrift
-        expr: llm_prompt_schema_validity_ratio < 0.90
-        for: 1m
-        labels:
-          severity: critical
-          domain: ai-quality
-        annotations:
-          summary: "Silent HTTP-200 JSON schema drift on {{ $labels.prompt_version }}"
-          description: "JSON schema validity dropped to {{ $value | humanizePercentage }} even while HTTP 200 OK remained healthy."
-
-      - alert: LLMCostPerValidResponseSpike
-        expr: llm_cost_per_valid_response_inr > 0.08
-        for: 1m
-        labels:
-          severity: warning
-          domain: finops
-        annotations:
-          summary: "Cost per Valid Response spiked on {{ $labels.prompt_version }}"
-          description: "Effective cost per schema-valid completion reached ₹{{ $value | printf \"%.3f\" }} due to verbosity bloat or invalid retries."
+          description: "Over 25,000 tokens were billed on failed/timed-out requests in the last hour."
 
       - alert: LLMFinOpsBudgetBreach
-        expr: llm_finops_hourly_burn_inr > llm_finops_budget_cap_inr
+        expr: llm_budget_utilization_ratio > 1.0
         for: 0m
         labels:
           severity: critical
           domain: finops
         annotations:
-          summary: "Hourly AI spend burn exceeded configured FinOps budget cap"
-          description: "Current hourly burn ₹{{ $value | printf \"%.2f\" }}/hr breached cap — engage Tier-2 Local Llama 3.1 (₹0) kill-switch."
+          summary: "Hourly AI spend burn exceeded 100% of FinOps budget cap"
+          description: "Budget utilization ratio reached {{ $value | humanizePercentage }} — review FinOps kill-switch policy."
+
+  - name: llmscope_track4_ai_quality_alerts
+    interval: 15s
+    rules:
+      - alert: LLMSilentHttp200FailureSpike
+        expr: (sum by (provider, model, prompt_version) (rate(llm_silent_failures_total[5m])) / clamp_min(sum by (provider, model) (rate(llm_requests_total[5m])), 0.001)) > 0.05
+        for: 1m
+        labels:
+          severity: critical
+          domain: ai-quality
+          track: track-4
+        annotations:
+          summary: "Silent HTTP 200 failure spike on {{ $labels.model }} ({{ $labels.prompt_version }})"
+          description: "More than 5% of HTTP 200 responses failed semantic/schema validation ({{ $value | humanizePercentage }})."
+
+      - alert: RAGPoorRetrievalQuality
+        expr: (histogram_quantile(0.5, sum by (le, collection) (rate(rag_retrieval_score_bucket[5m]))) < 0.45) or ((sum by (collection) (rate(rag_empty_retrievals_total[5m])) / clamp_min(sum by (collection) (rate(rag_retrieval_score_count[5m])), 0.001)) > 0.15)
+        for: 1m
+        labels:
+          severity: warning
+          domain: rag-quality
+          track: track-4
+        annotations:
+          summary: "Poor RAG retrieval quality in collection {{ $labels.collection }}"
+          description: "Median similarity dropped below 0.45 or empty retrievals exceeded 15% over 5 minutes."
+
+      - alert: MCPToolRetryLoop
+        expr: sum by (tool_name) (rate(mcp_tool_retries_total[2m])) > 0.5
+        for: 1m
+        labels:
+          severity: warning
+          domain: mcp-reliability
+          track: track-4
+        annotations:
+          summary: "MCP tool retry loop detected on {{ $labels.tool_name }}"
+          description: "Tool {{ $labels.tool_name }} is retrying at {{ $value | printf \"%.2f\" }} retries/sec."
+
+      - alert: LLMPromptV2Regression
+        expr: ((sum(rate(llm_prompt_schema_valid_total{prompt_version="v1",status="valid"}[5m])) / clamp_min(sum(rate(llm_prompt_schema_valid_total{prompt_version="v1"}[5m])), 0.001)) - (sum(rate(llm_prompt_schema_valid_total{prompt_version="v2",status="valid"}[5m])) / clamp_min(sum(rate(llm_prompt_schema_valid_total{prompt_version="v2"}[5m])), 0.001))) > 0.10
+        for: 1m
+        labels:
+          severity: critical
+          domain: prompt-regression
+          track: track-4
+        annotations:
+          summary: "Prompt v2 regression detected vs v1 baseline"
+          description: "v2 schema validity dropped more than 10 percentage points below v1 (delta: {{ $value | humanizePercentage }})."
 

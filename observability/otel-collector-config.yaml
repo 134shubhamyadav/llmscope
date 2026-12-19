@@ -7,12 +7,76 @@ receivers:
         endpoint: 0.0.0.0:4318
 
 processors:
-  batch:
-    timeout: 2s
-    send_batch_size: 256
   memory_limiter:
     check_interval: 5s
     limit_mib: 256
+
+  # Drop high-volume health/metrics scrape noise before sampling & storage
+  filter/noise:
+    error_mode: ignore
+    traces:
+      span:
+        - 'attributes["http.route"] == "/health"'
+        - 'attributes["http.route"] == "/metrics"'
+        - 'attributes["url.path"] == "/health"'
+        - 'attributes["url.path"] == "/metrics"'
+
+  # Defense-in-depth PII redaction before spans/logs reach Tempo or Loki
+  transform/redact_pii:
+    error_mode: ignore
+    trace_statements:
+      - context: span
+        statements:
+          - replace_pattern(attributes["gen_ai.prompt"], "[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\\.[A-Za-z]{2,}", "[REDACTED_EMAIL]")
+          - replace_pattern(attributes["gen_ai.prompt"], "\\b[A-Z]{5}\\d{4}[A-Z]\\b", "[REDACTED_PAN]")
+          - replace_pattern(attributes["gen_ai.prompt"], "(?:\\+91[\\s-]?)?[6-9]\\d{4}[\\s-]?\\d{5}", "[REDACTED_PHONE]")
+          - replace_pattern(attributes["llm.error_message"], "[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\\.[A-Za-z]{2,}", "[REDACTED_EMAIL]")
+    log_statements:
+      - context: log
+        statements:
+          - replace_pattern(body, "[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\\.[A-Za-z]{2,}", "[REDACTED_EMAIL]")
+          - replace_pattern(body, "\\b[A-Z]{5}\\d{4}[A-Z]\\b", "[REDACTED_PAN]")
+          - replace_pattern(body, "(?:\\+91[\\s-]?)?[6-9]\\d{4}[\\s-]?\\d{5}", "[REDACTED_PHONE]")
+
+  # Quality-aware tail sampling: keep 100% of interesting failures/regressions,
+  # sample 20% of routine healthy traffic to cut Tempo storage costs.
+  tail_sampling:
+    decision_wait: 5s
+    num_traces: 5000
+    expected_new_traces_per_sec: 50
+    policies:
+      - name: keep-errors
+        type: status_code
+        status_code:
+          status_codes: [ERROR]
+      - name: keep-silent-http200-failures
+        type: string_attribute
+        string_attribute:
+          key: llm.silent_failure
+          values: ["true"]
+      - name: keep-slow-traces
+        type: latency
+        latency:
+          threshold_ms: 1500
+      - name: keep-mcp-retries
+        type: numeric_attribute
+        numeric_attribute:
+          key: mcp.attempt
+          min_value: 2
+      - name: keep-poor-rag-retrieval
+        type: numeric_attribute
+        numeric_attribute:
+          key: rag.top_score
+          min_value: 0
+          max_value: 0.49
+      - name: sample-healthy-baseline
+        type: probabilistic
+        probabilistic:
+          sampling_percentage: 20
+
+  batch:
+    timeout: 2s
+    send_batch_size: 256
 
 exporters:
   otlp/tempo:
@@ -28,9 +92,9 @@ service:
   pipelines:
     traces:
       receivers: [otlp]
-      processors: [memory_limiter, batch]
+      processors: [memory_limiter, filter/noise, transform/redact_pii, tail_sampling, batch]
       exporters: [otlp/tempo, debug]
     logs:
       receivers: [otlp]
-      processors: [memory_limiter, batch]
+      processors: [memory_limiter, transform/redact_pii, batch]
       exporters: [otlphttp/loki]

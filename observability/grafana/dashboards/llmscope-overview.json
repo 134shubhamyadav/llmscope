@@ -52,7 +52,7 @@
       "type": "timeseries",
       "targets": [
         {
-          "expr": "sum(rate(llm_request_errors_total[5m])) / clamp_min(sum(rate(llm_requests_total[5m])), 0.001)",
+          "expr": "sum(rate(llm_errors_total[5m])) / clamp_min(sum(rate(llm_requests_total[5m])), 0.001)",
           "legendFormat": "Error Ratio",
           "refId": "A"
         }
@@ -104,12 +104,12 @@
       "type": "timeseries",
       "targets": [
         {
-          "expr": "sum by (model) (increase(llm_input_tokens_total[15m]))",
+          "expr": "sum by (model) (increase(llm_tokens_total{type=\"input\"}[15m]))",
           "legendFormat": "Input · {{model}}",
           "refId": "A"
         },
         {
-          "expr": "sum by (model) (increase(llm_output_tokens_total[15m]))",
+          "expr": "sum by (model) (increase(llm_tokens_total{type=\"output\"}[15m]))",
           "legendFormat": "Output · {{model}}",
           "refId": "B"
         }
@@ -119,18 +119,18 @@
       "datasource": { "type": "prometheus", "uid": "llmscope-prometheus" },
       "fieldConfig": {
         "defaults": {
-          "unit": "currencyINR",
+          "unit": "currencyUSD",
           "color": { "mode": "palette-classic" }
         },
         "overrides": []
       },
       "gridPos": { "h": 8, "w": 12, "x": 0, "y": 16 },
       "id": 5,
-      "title": "Estimated AI Cost by Provider & Model (INR)",
+      "title": "Estimated AI Cost by Provider & Model (USD)",
       "type": "barchart",
       "targets": [
         {
-          "expr": "sum by (provider, model) (llm_estimated_cost_total{currency=\"INR\"})",
+          "expr": "sum by (provider, model) (llm_estimated_cost_usd_total)",
           "legendFormat": "{{provider}} / {{model}}",
           "refId": "A"
         }
@@ -140,20 +140,30 @@
       "datasource": { "type": "prometheus", "uid": "llmscope-prometheus" },
       "fieldConfig": {
         "defaults": {
-          "unit": "s",
+          "unit": "short",
           "color": { "mode": "palette-classic" }
         },
         "overrides": []
       },
       "gridPos": { "h": 8, "w": 12, "x": 12, "y": 16 },
       "id": 6,
-      "title": "Provider Latency Comparison (p95)",
-      "type": "bargauge",
+      "title": "Retries, Rate Limits & Timeouts by Provider",
+      "type": "timeseries",
       "targets": [
         {
-          "expr": "histogram_quantile(0.95, sum by (le, provider) (rate(llm_request_duration_seconds_bucket[15m])))",
-          "legendFormat": "{{provider}}",
+          "expr": "sum by (provider) (increase(llm_request_retries_total[15m]))",
+          "legendFormat": "Retries · {{provider}}",
           "refId": "A"
+        },
+        {
+          "expr": "sum by (provider) (increase(llm_rate_limits_total[15m]))",
+          "legendFormat": "429 Rate Limits · {{provider}}",
+          "refId": "B"
+        },
+        {
+          "expr": "sum by (provider) (increase(llm_timeouts_total[15m]))",
+          "legendFormat": "Timeouts · {{provider}}",
+          "refId": "C"
         }
       ]
     },
@@ -174,7 +184,7 @@
       "datasource": { "type": "tempo", "uid": "llmscope-tempo" },
       "gridPos": { "h": 8, "w": 12, "x": 12, "y": 24 },
       "id": 8,
-      "title": "Recent LLM Request Traces (Tempo)",
+      "title": "Recent 8-Span LLM Traces (Tempo)",
       "type": "table",
       "targets": [
         {
@@ -230,7 +240,7 @@
       "type": "timeseries",
       "targets": [
         {
-          "expr": "histogram_quantile(0.50, sum by (le, model) (rate(llm_output_tokens_per_second_bucket[5m])))",
+          "expr": "histogram_quantile(0.50, sum by (le, model) (rate(llm_tokens_per_second_bucket[5m])))",
           "legendFormat": "{{model}} tok/s",
           "refId": "A"
         }
@@ -247,12 +257,12 @@
       },
       "gridPos": { "h": 8, "w": 12, "x": 0, "y": 40 },
       "id": 11,
-      "title": "Guardrail Evaluations & Flags",
+      "title": "Guardrail Violations by Check Type",
       "type": "barchart",
       "targets": [
         {
-          "expr": "sum by (check_type, outcome) (llm_guardrail_triggers_total)",
-          "legendFormat": "{{outcome}} · {{check_type}}",
+          "expr": "sum by (provider, check_type) (llm_guardrail_violations_total)",
+          "legendFormat": "{{provider}} · {{check_type}}",
           "refId": "A"
         }
       ]
@@ -261,24 +271,32 @@
       "datasource": { "type": "prometheus", "uid": "llmscope-prometheus" },
       "fieldConfig": {
         "defaults": {
-          "unit": "short",
-          "color": { "mode": "palette-classic" }
+          "unit": "percentunit",
+          "color": { "mode": "thresholds" },
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              { "color": "green", "value": null },
+              { "color": "yellow", "value": 0.75 },
+              { "color": "red", "value": 1.0 }
+            ]
+          }
         },
         "overrides": []
       },
       "gridPos": { "h": 8, "w": 12, "x": 12, "y": 40 },
       "id": 12,
-      "title": "Circuit Breaker Failover Reroutes & Wasted Tokens",
+      "title": "FinOps Budget Utilization & Failover Reroutes",
       "type": "timeseries",
       "targets": [
         {
-          "expr": "sum by (from_provider, to_model) (llm_failover_events_total)",
-          "legendFormat": "Failover {{from_provider}} -> {{to_model}}",
+          "expr": "llm_budget_utilization_ratio",
+          "legendFormat": "Budget Utilization Ratio",
           "refId": "A"
         },
         {
-          "expr": "sum by (provider) (llm_wasted_tokens_total)",
-          "legendFormat": "Wasted Tokens · {{provider}}",
+          "expr": "sum by (from_provider, to_provider) (llm_failover_reroutes_total)",
+          "legendFormat": "Failover {{from_provider}} -> {{to_provider}}",
           "refId": "B"
         }
       ]

@@ -1,4 +1,4 @@
-export type ProviderId = 'openai' | 'anthropic' | 'ollama';
+export type ProviderId = 'openai' | 'groq' | 'openrouter' | 'ollama';
 export type Environment = 'development' | 'staging' | 'production';
 export type TimeRange = '15m' | '1h' | '6h' | '24h' | '7d';
 export type Currency = 'INR' | 'USD';
@@ -10,9 +10,12 @@ export type AlertMetricType =
   | 'error_rate_pct'
   | 'tokens_per_hour'
   | 'daily_cost_inr'
-  | 'provider_unavailable';
+  | 'provider_unavailable'
+  | 'guardrail_violation_rate_pct';
 
 export type TelemetrySource = 'demo' | 'live';
+export type DataState = 'live' | 'demo' | 'unconfigured';
+export type TokenUsageSource = 'reported' | 'estimated';
 
 export interface ModelPricing {
   modelId: string;
@@ -21,6 +24,8 @@ export interface ModelPricing {
   inputPer1MUsd: number;
   outputPer1MUsd: number;
   verified: boolean;
+  pricingSource: string;
+  lastUpdated: string;
   notes: string;
 }
 
@@ -34,6 +39,14 @@ export interface ProviderModelConfig {
   description: string;
 }
 
+export interface DiscoveredModel {
+  id: string;
+  name: string;
+  provider: ProviderId;
+  contextWindow?: number;
+  ownedBy?: string;
+}
+
 export interface ProviderConfig {
   id: ProviderId;
   name: string;
@@ -41,7 +54,13 @@ export interface ProviderConfig {
   enabled: boolean;
   envVarName: string;
   credentialsConfigured: boolean;
-  connectionStatus: 'demo_simulated' | 'connected' | 'unconfigured' | 'unreachable' | 'degraded';
+  connectionStatus:
+    | 'demo_simulated'
+    | 'connected'
+    | 'unconfigured'
+    | 'unreachable'
+    | 'degraded'
+    | 'error';
   endpointSummary: string;
   lastTestedAt: string | null;
   lastTestMessage: string | null;
@@ -51,9 +70,11 @@ export interface ProviderConfig {
 export interface RequestTimingBreakdown {
   authAndQueueMs: number;
   promptPrepMs: number;
+  providerSelectionMs: number;
   providerTtftMs: number;
   providerStreamMs: number;
   postProcessMs: number;
+  guardrailMs: number;
 }
 
 export interface GuardrailSummary {
@@ -78,11 +99,15 @@ export interface LLMRequestRecord {
   inputTokens: number;
   outputTokens: number;
   totalTokens: number;
+  usageSource: TokenUsageSource;
+  retryCount: number;
+  streaming: boolean;
   estimatedCostUsd: number;
   estimatedCostInr: number;
   errorType: string | null;
   errorMessage: string | null;
   promptSummary: string;
+  responsePreview?: string;
   timing: RequestTimingBreakdown;
   guardrail: GuardrailSummary;
   failoverFrom?: ProviderId | null;
@@ -175,9 +200,11 @@ export interface ComparisonModelResult {
   model: string;
   status: 'success' | 'error';
   latencyMs: number;
+  ttftMs: number;
   inputTokens: number;
   outputTokens: number;
   totalTokens: number;
+  usageSource: TokenUsageSource;
   estimatedCostUsd: number;
   estimatedCostInr: number;
   responsePreview: string;
@@ -230,7 +257,8 @@ export interface TimeSeriesPoint {
   outputTokens: number;
   totalTokens: number;
   openaiCostUsd: number;
-  anthropicCostUsd: number;
+  groqCostUsd: number;
+  openrouterCostUsd: number;
   ollamaCostUsd: number;
   totalCostUsd: number;
 }
@@ -252,6 +280,8 @@ export interface ModelAggregateStat {
 
 export interface OverviewResponse {
   demoMode: boolean;
+  dataState: DataState;
+  configuredLiveProviders: ProviderId[];
   incidentActive: boolean;
   failoverState: {
     active: boolean;
@@ -331,11 +361,20 @@ export interface OverviewResponse {
   activeFiringAlerts: number;
 }
 
+export interface TelemetryDeliveryStats {
+  exportedCount: number;
+  failedCount: number;
+  lastError: string | null;
+  lastSuccessAt: string | null;
+}
+
 export interface ObservabilityHealthResponse {
   status: 'ok';
   demoMode: boolean;
+  dataState: DataState;
   incidentActive: boolean;
   uptimeSeconds: number;
+  configuredProviders: ProviderId[];
   services: {
     prometheusMetricsEndpoint: {
       available: boolean;
@@ -346,11 +385,13 @@ export interface ObservabilityHealthResponse {
       available: boolean;
       otlpEndpointConfigured: boolean;
       otlpEndpoint: string | null;
-      status: 'active_in_memory' | 'exporting_otlp';
+      status: 'active_in_memory' | 'exporting_otlp' | 'export_degraded';
+      delivery: TelemetryDeliveryStats;
     };
     lokiExporter: {
       configured: boolean;
-      status: 'not_configured' | 'configured';
+      status: 'not_configured' | 'configured' | 'export_degraded';
+      delivery: TelemetryDeliveryStats;
     };
     tempoBackend: {
       configured: boolean;
@@ -471,9 +512,34 @@ export interface AutomatedRcaReport {
   markdown: string;
 }
 
+export interface AIIncidentInvestigationReport {
+  id: string;
+  generatedAt: string;
+  mode: 'ai_live' | 'deterministic_fallback';
+  providerUsed: ProviderId | 'deterministic';
+  modelUsed: string;
+  summary: string;
+  observedSymptoms: string[];
+  relevantEvidence: Array<{
+    type: 'request' | 'trace' | 'log' | 'alert' | 'metric';
+    referenceId: string;
+    detail: string;
+  }>;
+  suspectedRootCause: string;
+  confidenceLevel: 'high' | 'medium' | 'low';
+  recommendedActions: Array<{
+    action: string;
+    requiresApproval: boolean;
+    suggestedActionKey?: 'activate_failover' | 'rollback_canary' | 'reset_incident';
+  }>;
+  relatedRequestIds: string[];
+  relatedTraceIds: string[];
+  disclaimer: string;
+}
+
 export interface ReliabilityDashboardResponse {
   canary: PromptCanaryState;
   finops: FinOpsKillSwitchState;
   latestRca: AutomatedRcaReport | null;
+  latestAiInvestigation: AIIncidentInvestigationReport | null;
 }
-

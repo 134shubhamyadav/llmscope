@@ -1,16 +1,34 @@
-import type { Environment, LogEntry, LogLevel, ProviderId, TelemetrySource } from '../../src/types/telemetry.ts';
-import { redactSensitiveText } from '../security/redactor.ts';
-import { pipelineCounters } from './metrics.ts';
+import crypto from 'node:crypto';
+import type {
+  Environment,
+  LogEntry,
+  LogLevel,
+  ProviderId,
+  TelemetryDeliveryStats,
+  TelemetrySource,
+} from '../../src/types/telemetry.js';
+import { redactText, sanitizeAttributes, validateServiceUrl } from '../security/redactor.js';
 
-/**
- * Structured logger with automatic secret redaction, traceId/requestId correlation,
- * and optional Grafana Loki push integration when LOKI_URL is set.
- */
+const rawLokiUrl = process.env.LOKI_URL?.trim() || null;
+const validatedLoki = validateServiceUrl(rawLokiUrl || undefined);
+const lokiUrl = validatedLoki.valid && validatedLoki.normalized ? validatedLoki.normalized : null;
 
-let logSequence = 1000;
+const lokiStats: TelemetryDeliveryStats = {
+  exportedCount: 0,
+  failedCount: 0,
+  lastError: null,
+  lastSuccessAt: null,
+};
 
-export interface CreateLogInput {
-  timestamp?: string;
+export function isLokiConfigured(): boolean {
+  return Boolean(lokiUrl);
+}
+
+export function getLokiDeliveryStats(): TelemetryDeliveryStats {
+  return { ...lokiStats };
+}
+
+export interface CreateLogParams {
   level: LogLevel;
   service: string;
   provider: ProviderId | 'system';
@@ -21,87 +39,88 @@ export interface CreateLogInput {
   message: string;
   attributes?: Record<string, string | number | boolean>;
   source: TelemetrySource;
-  redactEnabled?: boolean;
+  redactSensitiveLogs: boolean;
+  timestamp?: string;
 }
 
-export function createStructuredLog(input: CreateLogInput): LogEntry {
-  const redactEnabled = input.redactEnabled !== false;
-  const { sanitized, redactedFields } = redactSensitiveText(input.message, redactEnabled);
+export function createStructuredLog(params: CreateLogParams): LogEntry {
+  const msgRedaction = redactText(params.message, params.redactSensitiveLogs);
+  const attrRedaction = sanitizeAttributes(params.attributes || {}, params.redactSensitiveLogs);
+  const redactedFields = Array.from(
+    new Set([...msgRedaction.redactedFields, ...attrRedaction.redactedFields])
+  );
 
-  const safeAttributes: Record<string, string | number | boolean> = {};
-  const attrRedacted = new Set<string>(redactedFields);
-
-  for (const [key, val] of Object.entries(input.attributes || {})) {
-    if (typeof val === 'string') {
-      const res = redactSensitiveText(val, redactEnabled);
-      safeAttributes[key] = res.sanitized;
-      for (const f of res.redactedFields) attrRedacted.add(f);
-    } else {
-      safeAttributes[key] = val;
-    }
-  }
-
-  if (attrRedacted.size > 0) {
-    pipelineCounters.logsRedacted += 1;
-  }
-
-  logSequence += 1;
   const entry: LogEntry = {
-    id: `log_${Date.now().toString(36)}_${logSequence}`,
-    timestamp: input.timestamp || new Date().toISOString(),
-    level: input.level,
-    service: input.service,
-    provider: input.provider,
-    model: input.model,
-    environment: input.environment,
-    requestId: input.requestId,
-    traceId: input.traceId,
-    message: sanitized,
-    redactedFields: Array.from(attrRedacted),
-    attributes: safeAttributes,
-    source: input.source,
+    id: `log_${crypto.randomBytes(5).toString('hex')}`,
+    timestamp: params.timestamp || new Date().toISOString(),
+    level: params.level,
+    service: params.service,
+    provider: params.provider,
+    model: params.model,
+    environment: params.environment,
+    requestId: params.requestId,
+    traceId: params.traceId,
+    message: msgRedaction.sanitized,
+    redactedFields,
+    attributes: attrRedaction.attributes,
+    source: params.source,
   };
 
-  // Optional push to Grafana Loki when running full Docker observability stack
-  const lokiUrl = process.env.LOKI_URL?.trim();
   if (lokiUrl) {
-    const pushEndpoint = `${lokiUrl.replace(/\/+$/, '')}/loki/api/v1/push`;
-    const nsTimestamp = `${BigInt(new Date(entry.timestamp).getTime()) * 1_000_000n}`;
-    const body = {
-      streams: [
-        {
-          stream: {
-            service: entry.service,
-            level: entry.level,
-            provider: entry.provider,
-            environment: entry.environment,
-            source: entry.source,
-          },
-          values: [
-            [
-              nsTimestamp,
-              JSON.stringify({
-                message: entry.message,
-                request_id: entry.requestId,
-                trace_id: entry.traceId,
-                model: entry.model,
-                attributes: entry.attributes,
-              }),
-            ],
-          ],
-        },
-      ],
-    };
-
-    fetch(pushEndpoint, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(body),
-      signal: AbortSignal.timeout(2000),
-    }).catch(() => {
-      // Silently ignore when Loki is not running in standalone mode
+    pushLogToLoki(entry).catch((err) => {
+      lokiStats.failedCount += 1;
+      lokiStats.lastError = redactText(
+        err instanceof Error ? err.message : String(err),
+        true
+      ).sanitized;
     });
   }
 
   return entry;
+}
+
+async function pushLogToLoki(entry: LogEntry): Promise<void> {
+  if (!lokiUrl) return;
+  const endpoint = `${lokiUrl}/loki/api/v1/push`;
+  const tsNano = (BigInt(new Date(entry.timestamp).getTime()) * 1_000_000n).toString();
+  const payload = {
+    streams: [
+      {
+        stream: {
+          service: entry.service,
+          level: entry.level,
+          provider: entry.provider,
+          environment: entry.environment,
+          source: entry.source,
+        },
+        values: [
+          [
+            tsNano,
+            JSON.stringify({
+              message: entry.message,
+              model: entry.model,
+              request_id: entry.requestId,
+              trace_id: entry.traceId,
+              attributes: entry.attributes,
+            }),
+          ],
+        ],
+      },
+    ],
+  };
+
+  const res = await fetch(endpoint, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload),
+    signal: AbortSignal.timeout(2000),
+  });
+
+  if (res.ok) {
+    lokiStats.exportedCount += 1;
+    lokiStats.lastSuccessAt = new Date().toISOString();
+  } else {
+    lokiStats.failedCount += 1;
+    lokiStats.lastError = `Loki push failed with HTTP ${res.status}`;
+  }
 }

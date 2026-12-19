@@ -1,20 +1,31 @@
 import { useMemo, useState } from 'react';
+import { AnimatePresence, motion } from 'motion/react';
 import {
-  Search,
   Download,
-  ShieldCheck,
   ExternalLink,
   ChevronDown,
   ChevronRight,
+  ScrollText,
 } from 'lucide-react';
 import { useTelemetry } from '../context/TelemetryContext';
+import {
+  Button,
+  EmptyState,
+  NoticeBanner,
+  PageHeader,
+  PaginationBar,
+  Panel,
+  SearchInput,
+  SegmentedControl,
+  Select,
+} from '../components/ui';
 import type { LogLevel, ProviderId } from '../types/telemetry';
 import { downloadCsv, formatDateTime, providerDisplayName } from '../utils/format';
 
 const LEVEL_STYLES: Record<LogLevel, string> = {
-  DEBUG: 'text-slate-400',
+  DEBUG: 'text-[#687185]',
   INFO: 'text-[#38BDF8]',
-  WARN: 'text-[#FACC15]',
+  WARN: 'text-[#F59E0B]',
   ERROR: 'text-[#EF4444]',
 };
 
@@ -25,6 +36,8 @@ export function LogsPage() {
   const [levelFilter, setLevelFilter] = useState<LogLevel | 'all'>('all');
   const [providerFilter, setProviderFilter] = useState<ProviderId | 'system' | 'all'>('all');
   const [expandedId, setExpandedId] = useState<string | null>(null);
+  const [page, setPage] = useState(1);
+  const pageSize = 30;
 
   const filtered = useMemo(() => {
     const q = search.trim().toLowerCase();
@@ -45,6 +58,10 @@ export function LogsPage() {
     });
   }, [logs, search, levelFilter, providerFilter]);
 
+  const totalPages = Math.max(1, Math.ceil(filtered.length / pageSize));
+  const safePage = Math.min(page, totalPages);
+  const paginatedLogs = filtered.slice((safePage - 1) * pageSize, safePage * pageSize);
+
   const handleExportCsv = () => {
     downloadCsv(
       'llmscope-structured-logs.csv',
@@ -64,184 +81,208 @@ export function LogsPage() {
 
   return (
     <div className="space-y-5">
-      {/* Header */}
-      <div className="flex flex-wrap items-center justify-between gap-4">
-        <div>
-          <h2 className="text-lg font-semibold text-white">Structured Log Explorer (Loki View)</h2>
-          <p className="text-xs text-slate-400 mt-0.5">
-            Correlated application and inference logs with automatic secret redaction
-          </p>
-        </div>
-        <button
-          onClick={handleExportCsv}
-          className="h-8 px-3 inline-flex items-center gap-1.5 text-xs font-medium text-slate-200 bg-[#151C2C] hover:bg-[#1B2435] border border-[#263247] rounded-md"
-        >
-          <Download className="w-3.5 h-3.5 text-[#38BDF8]" />
-          Export CSV ({filtered.length})
-        </button>
-      </div>
+      <PageHeader
+        title="Structured Log Explorer (Loki View)"
+        description="Correlated application and inference logs with automatic secret redaction."
+        actions={
+          <Button variant="secondary" size="sm" onClick={handleExportCsv}>
+            <Download className="w-3.5 h-3.5 text-[#38BDF8]" />
+            Export CSV ({filtered.length})
+          </Button>
+        }
+      />
 
       {/* Redaction Indicator Strip */}
-      <div className="bg-[#151C2C] border border-[#263247] rounded-lg px-4 py-2.5 flex items-center gap-2.5 text-xs text-slate-300">
-        <ShieldCheck className="w-4 h-4 text-[#22C55E] shrink-0" />
-        <span>
-          Automatic redaction active: API keys, Authorization headers, Bearer tokens, and credentials
-          are replaced with <code className="font-mono text-[#22C55E]">[REDACTED]</code> before
-          indexing or Loki export.
-        </span>
-      </div>
+      <NoticeBanner tone="success">
+        Automatic redaction active: API keys, Authorization headers, Bearer tokens, and credentials
+        are replaced with <code className="font-mono text-[#22C55E]">[REDACTED]</code> before
+        indexing or Loki export.
+      </NoticeBanner>
 
       {/* Filters */}
-      <div className="bg-[#151C2C] border border-[#263247] rounded-lg p-3.5 flex flex-wrap items-center gap-2.5">
-        <div className="relative flex-1 min-w-[230px]">
-          <Search className="w-3.5 h-3.5 text-slate-500 absolute left-3 top-1/2 -translate-y-1/2" />
-          <input
-            type="text"
-            value={search}
-            onChange={(e) => setSearch(e.target.value)}
-            placeholder="Search log message, Request ID, Trace ID, or service..."
-            className="w-full h-8 pl-8 pr-3 text-xs bg-[#0B0F19] border border-[#263247] rounded-md text-slate-100 placeholder:text-slate-500 focus:outline-none focus:border-[#8B5CF6]"
-          />
-        </div>
+      <div className="bg-[#11131B] border border-white/[0.08] rounded-[10px] p-3 flex flex-wrap items-center gap-2.5">
+        <SearchInput
+          value={search}
+          onChange={(v) => {
+            setSearch(v);
+            setPage(1);
+          }}
+          placeholder="Search log message, Request ID, Trace ID, or service…"
+          className="flex-1 min-w-[230px]"
+        />
 
-        <div className="flex items-center p-0.5 bg-[#0B0F19] border border-[#263247] rounded-md">
-          {(['all', 'DEBUG', 'INFO', 'WARN', 'ERROR'] as const).map((lv) => (
-            <button
-              key={lv}
-              onClick={() => setLevelFilter(lv)}
-              className={`px-2.5 py-1 text-xs font-mono rounded ${
-                levelFilter === lv
-                  ? 'bg-[#1B2435] text-white font-medium'
-                  : 'text-slate-400 hover:text-slate-200'
-              }`}
-            >
-              {lv === 'all' ? 'ALL' : lv}
-            </button>
-          ))}
-        </div>
+        <SegmentedControl
+          layoutId="logs-level-filter"
+          size="xs"
+          value={levelFilter}
+          onChange={(v) => {
+            setLevelFilter(v);
+            setPage(1);
+          }}
+          options={[
+            { value: 'all', label: <span className="font-mono">ALL</span> },
+            { value: 'DEBUG', label: <span className="font-mono">DEBUG</span> },
+            { value: 'INFO', label: <span className="font-mono">INFO</span> },
+            { value: 'WARN', label: <span className="font-mono">WARN</span> },
+            { value: 'ERROR', label: <span className="font-mono">ERROR</span> },
+          ]}
+        />
 
-        <select
+        <Select
           aria-label="Provider filter"
           value={providerFilter}
-          onChange={(e) => setProviderFilter(e.target.value as ProviderId | 'system' | 'all')}
-          className="h-8 px-2.5 text-xs bg-[#0B0F19] border border-[#263247] rounded-md text-slate-200"
+          onChange={(e) => {
+            setProviderFilter(e.target.value as ProviderId | 'system' | 'all');
+            setPage(1);
+          }}
         >
           <option value="all">All Providers</option>
           <option value="openai">OpenAI</option>
-          <option value="anthropic">Anthropic</option>
+          <option value="groq">Groq</option>
+          <option value="openrouter">OpenRouter</option>
           <option value="ollama">Ollama</option>
           <option value="system">System</option>
-        </select>
+        </Select>
       </div>
 
       {/* Log Stream Table */}
-      <div className="bg-[#151C2C] border border-[#263247] rounded-lg overflow-hidden divide-y divide-[#263247]">
+      <Panel>
         {filtered.length === 0 ? (
-          <div className="p-10 text-center text-xs text-slate-400">
-            No log entries match your current query.
-          </div>
+          <EmptyState
+            icon={ScrollText}
+            title="No log entries match"
+            description="Adjust your search query, severity level, or provider filter to view structured logs."
+          />
         ) : (
-          filtered.slice(0, 100).map((entry) => {
-            const expanded = expandedId === entry.id;
-            return (
-              <div key={entry.id} className="text-xs">
-                <button
-                  onClick={() => setExpandedId(expanded ? null : entry.id)}
-                  className="w-full text-left px-4 py-2.5 hover:bg-[#1B2435]/50 transition-colors flex flex-col lg:flex-row lg:items-center gap-2 lg:gap-4"
-                >
-                  <div className="flex items-center gap-2.5 shrink-0 font-mono tabular-nums">
-                    {expanded ? (
-                      <ChevronDown className="w-3.5 h-3.5 text-slate-500" />
-                    ) : (
-                      <ChevronRight className="w-3.5 h-3.5 text-slate-500" />
-                    )}
-                    <span className="text-slate-500 w-32">{formatDateTime(entry.timestamp)}</span>
-                    <span className={`font-semibold w-12 ${LEVEL_STYLES[entry.level]}`}>
-                      {entry.level}
-                    </span>
-                    <span className="text-slate-400 w-36 truncate">{entry.service}</span>
-                  </div>
-
-                  <div className="flex-1 min-w-0 font-mono text-slate-200 truncate">
-                    {entry.message}
-                  </div>
-
-                  <div className="flex items-center gap-3 shrink-0 font-mono text-[11px] text-slate-400">
-                    <span>{providerDisplayName(entry.provider)}</span>
-                    {entry.redactedFields.length > 0 && (
-                      <span className="text-[#22C55E]">redacted</span>
-                    )}
-                  </div>
-                </button>
-
-                {expanded && (
-                  <div className="px-6 py-4 bg-[#0B0F19] border-t border-[#263247] space-y-3">
-                    <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
-                      <div className="flex flex-wrap items-center gap-4 font-mono text-[11px] text-slate-400">
-                        <span>
-                          model: <span className="text-slate-200">{entry.model}</span>
-                        </span>
-                        <span>
-                          env: <span className="text-slate-200">{entry.environment}</span>
-                        </span>
-                        {entry.requestId && (
-                          <span>
-                            request_id: <span className="text-[#38BDF8]">{entry.requestId}</span>
-                          </span>
-                        )}
-                        {entry.traceId && (
-                          <span>
-                            trace_id: <span className="text-[#8B5CF6]">{entry.traceId}</span>
-                          </span>
-                        )}
-                      </div>
-                      <div className="flex items-center gap-2">
-                        {entry.requestId && (
-                          <button
-                            onClick={() => navigateToRequest(entry.requestId!)}
-                            className="px-2.5 py-1 text-[11px] font-medium bg-[#151C2C] hover:bg-[#1B2435] text-slate-200 border border-[#263247] rounded inline-flex items-center gap-1"
-                          >
-                            Open Request
-                            <ExternalLink className="w-3 h-3" />
-                          </button>
-                        )}
-                        {entry.traceId && (
-                          <button
-                            onClick={() => navigateToTrace(entry.traceId!)}
-                            className="px-2.5 py-1 text-[11px] font-medium bg-[#8B5CF6] hover:bg-[#7C3AED] text-white rounded inline-flex items-center gap-1"
-                          >
-                            Correlated Trace
-                            <ExternalLink className="w-3 h-3" />
-                          </button>
-                        )}
-                      </div>
+          <div className="divide-y divide-white/[0.06]">
+            {paginatedLogs.map((entry) => {
+              const expanded = expandedId === entry.id;
+              return (
+                <div key={entry.id} className="text-xs">
+                  <button
+                    type="button"
+                    onClick={() => setExpandedId(expanded ? null : entry.id)}
+                    aria-expanded={expanded}
+                    className={`w-full text-left px-4 py-2.5 transition-colors flex flex-col lg:flex-row lg:items-center gap-2 lg:gap-4 ${
+                      expanded ? 'bg-white/[0.04]' : 'hover:bg-white/[0.025]'
+                    }`}
+                  >
+                    <div className="flex items-center gap-2.5 shrink-0 font-mono tabular-nums">
+                      {expanded ? (
+                        <ChevronDown className="w-3.5 h-3.5 text-[#687185]" />
+                      ) : (
+                        <ChevronRight className="w-3.5 h-3.5 text-[#687185]" />
+                      )}
+                      <span className="text-[#687185] w-32">{formatDateTime(entry.timestamp)}</span>
+                      <span className={`font-semibold w-12 ${LEVEL_STYLES[entry.level]}`}>
+                        {entry.level}
+                      </span>
+                      <span className="text-[#9BA3B5] w-36 truncate">{entry.service}</span>
                     </div>
 
-                    <pre className="p-3 bg-[#111827] border border-[#263247] rounded font-mono text-[11px] text-slate-300 overflow-x-auto">
-                      {JSON.stringify(
-                        {
-                          timestamp: entry.timestamp,
-                          level: entry.level,
-                          service: entry.service,
-                          provider: entry.provider,
-                          model: entry.model,
-                          request_id: entry.requestId,
-                          trace_id: entry.traceId,
-                          redacted_fields: entry.redactedFields,
-                          attributes: entry.attributes,
-                          message: entry.message,
-                        },
-                        null,
-                        2
+                    <div className="flex-1 min-w-0 font-mono text-[#E2E6F0] truncate">
+                      {entry.message}
+                    </div>
+
+                    <div className="flex items-center gap-3 shrink-0 font-mono text-[11px] text-[#9BA3B5]">
+                      <span>{providerDisplayName(entry.provider)}</span>
+                      {entry.redactedFields.length > 0 && (
+                        <span className="text-[#22C55E]">redacted</span>
                       )}
-                    </pre>
-                  </div>
-                )}
-              </div>
-            );
-          })
+                    </div>
+                  </button>
+
+                  <AnimatePresence initial={false}>
+                    {expanded && (
+                      <motion.div
+                        initial={{ opacity: 0, height: 0 }}
+                        animate={{ opacity: 1, height: 'auto' }}
+                        exit={{ opacity: 0, height: 0 }}
+                        transition={{ duration: 0.16 }}
+                        className="overflow-hidden"
+                      >
+                        <div className="px-6 py-4 bg-[#090A0F] border-t border-white/[0.075] space-y-3">
+                          <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+                            <div className="flex flex-wrap items-center gap-4 font-mono text-[11px] text-[#9BA3B5]">
+                              <span>
+                                model: <span className="text-[#F3F4F8]">{entry.model}</span>
+                              </span>
+                              <span>
+                                env: <span className="text-[#F3F4F8]">{entry.environment}</span>
+                              </span>
+                              {entry.requestId && (
+                                <span>
+                                  request_id:{' '}
+                                  <span className="text-[#38BDF8]">{entry.requestId}</span>
+                                </span>
+                              )}
+                              {entry.traceId && (
+                                <span>
+                                  trace_id: <span className="text-[#9B90FF]">{entry.traceId}</span>
+                                </span>
+                              )}
+                            </div>
+                            <div className="flex items-center gap-2">
+                              {entry.requestId && (
+                                <Button
+                                  variant="secondary"
+                                  size="xs"
+                                  onClick={() => navigateToRequest(entry.requestId!)}
+                                >
+                                  Open Request
+                                  <ExternalLink className="w-3 h-3" />
+                                </Button>
+                              )}
+                              {entry.traceId && (
+                                <Button
+                                  variant="primary"
+                                  size="xs"
+                                  onClick={() => navigateToTrace(entry.traceId!)}
+                                >
+                                  Correlated Trace
+                                  <ExternalLink className="w-3 h-3" />
+                                </Button>
+                              )}
+                            </div>
+                          </div>
+
+                          <pre className="p-3.5 bg-[#0D0F16] border border-white/[0.08] rounded-[8px] font-mono text-[11px] text-[#C8CFDE] overflow-x-auto leading-relaxed">
+                            {JSON.stringify(
+                              {
+                                timestamp: entry.timestamp,
+                                level: entry.level,
+                                service: entry.service,
+                                provider: entry.provider,
+                                model: entry.model,
+                                request_id: entry.requestId,
+                                trace_id: entry.traceId,
+                                redacted_fields: entry.redactedFields,
+                                attributes: entry.attributes,
+                                message: entry.message,
+                              },
+                              null,
+                              2
+                            )}
+                          </pre>
+                        </div>
+                      </motion.div>
+                    )}
+                  </AnimatePresence>
+                </div>
+              );
+            })}
+          </div>
         )}
-      </div>
+
+        <PaginationBar
+          page={safePage}
+          totalPages={totalPages}
+          totalItems={filtered.length}
+          pageSize={pageSize}
+          itemLabel="logs"
+          onPageChange={setPage}
+        />
+      </Panel>
     </div>
   );
 }

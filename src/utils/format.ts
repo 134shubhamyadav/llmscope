@@ -56,8 +56,10 @@ export function providerDisplayName(provider: ProviderId | 'system' | 'all'): st
   switch (provider) {
     case 'openai':
       return 'OpenAI';
-    case 'anthropic':
-      return 'Anthropic';
+    case 'groq':
+      return 'Groq';
+    case 'openrouter':
+      return 'OpenRouter';
     case 'ollama':
       return 'Ollama';
     case 'system':
@@ -69,7 +71,11 @@ export function providerDisplayName(provider: ProviderId | 'system' | 'all'): st
   }
 }
 
-export function downloadCsv(filename: string, headers: string[], rows: Array<Array<string | number | null | undefined>>): void {
+export function downloadCsv(
+  filename: string,
+  headers: string[],
+  rows: Array<Array<string | number | null | undefined>>
+): void {
   const escapeCell = (value: string | number | null | undefined): string => {
     const str = value == null ? '' : String(value);
     if (/[",\n]/.test(str)) {
